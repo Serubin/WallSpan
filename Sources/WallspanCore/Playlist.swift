@@ -57,19 +57,49 @@ public struct Playlist {
         self.shuffled = shuffled
         self.recursiveScan = recursive
 
-        // Resume only if the saved order still describes this directory and these files.
+        // Resume only a walk of this directory in this mode; files that changed since are
+        // merged. State from before `playlistShuffled` passes as shuffled unless sorted.
         let saved = state?.playlistOrder.map { $0.map(URL.init(fileURLWithPath:)) }
-        if state?.playlistDirectory == directory.path,
-           let saved, Set(saved.map(\.path)) == Set(files.map(\.path)) {
+        let savedPaths = saved?.map(\.path)
+        let savedShuffled = state?.playlistShuffled ?? (savedPaths != savedPaths?.sorted())
+        if state?.playlistDirectory == directory.path, savedShuffled == shuffled,
+           let saved, !saved.isEmpty {
             self.order = saved
             // 0...count, not 0..<count: advance() persists after next(), so a completed
             // pass saves `count`; clamping down would replay the last image and skip the
             // reshuffle. The lower bound guards a hand-edited state.json.
             self.index = min(max(state?.playlistIndex ?? 0, 0), saved.count)
+            reconcile(with: files)
         } else {
             self.order = shuffled ? files.shuffled() : files
             self.index = 0
         }
+    }
+
+    /// Folds a fresh `scan` into the walk without restarting it: vanished files drop out,
+    /// and new ones join the part of the pass not yet played. Returns how many of each.
+    @discardableResult
+    public mutating func reconcile(with files: [URL]) -> (added: Int, removed: Int) {
+        let fresh = Set(files.map(\.path))
+        let known = Set(order.map(\.path))
+        guard fresh != known else { return (0, 0) }
+
+        let removed = order.filter { !fresh.contains($0.path) }.count
+        index = order[..<min(index, order.count)].filter { fresh.contains($0.path) }.count
+        order.removeAll { !fresh.contains($0.path) }
+
+        let added = files.filter { !known.contains($0.path) }
+        for f in added {
+            if shuffled {
+                order.insert(f, at: Int.random(in: index...order.count))
+            } else {
+                // Its sorted slot; one already passed this pass waits for the next.
+                let at = order.firstIndex { $0.path > f.path } ?? order.count
+                order.insert(f, at: at)
+                if at < index { index += 1 }
+            }
+        }
+        return (added.count, removed)
     }
 
     /// Returns the current image and advances, reshuffling when the bag empties.
@@ -87,5 +117,6 @@ public struct Playlist {
         state.playlistDirectory = directory.path
         state.playlistOrder = order.map(\.path)
         state.playlistIndex = index
+        state.playlistShuffled = shuffled
     }
 }
