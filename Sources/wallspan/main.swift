@@ -740,6 +740,8 @@ final class Cycler {
     /// Single-flight, so retries cannot compound: both the repeating timer and each retry
     /// call `tick()`.
     var retryWork: DispatchWorkItem?
+    /// Set by a build, so the rescan in the same tick can skip a scan it just did.
+    var playlistJustBuilt = false
     /// True while an apply is in flight. Needed because the read-back now turns the run
     /// loop instead of blocking it, so a timer or a queued block can land mid-apply. Every
     /// path that applies goes through `apply(_:layout:)` to hold it, or two applies
@@ -872,6 +874,7 @@ final class Cycler {
                 shuffled: config.shuffle, resuming: StateStore.load()
             )
             playlist = p
+            playlistJustBuilt = true
             retryDelay = 15
             retryWork?.cancel()
             retryWork = nil
@@ -884,6 +887,27 @@ final class Cycler {
             scheduleRetry()
             return nil
         }
+    }
+
+    /// Picks up images added to or removed from the directory since the playlist was built.
+    /// Called once per change, not from `ensurePlaylist`, which idle re-checks hit every 5s.
+    func rescanPlaylist() -> Bool {
+        defer { playlistJustBuilt = false }
+        if playlistJustBuilt, playlist != nil { return true }
+        guard let p = playlist else { return ensurePlaylist() != nil }
+        guard let files = try? Playlist.scan(p.directory, recursive: p.recursiveScan),
+              !files.isEmpty
+        else {
+            // Rebuilding reports the failure and starts the retry backoff.
+            playlist = nil
+            return ensurePlaylist() != nil
+        }
+        let (added, removed) = playlist!.reconcile(with: files)
+        if added + removed > 0 {
+            print("[\(timestamp())] playlist rescanned: +\(added) -\(removed), "
+                  + "\(files.count) images")
+        }
+        return true
     }
 
     /// The cycler's only route to `applyOnce`, so `applying` cannot be bypassed.
@@ -946,6 +970,7 @@ final class Cycler {
         // Last, so a config edit still lands mid-wait. A queued resume skips the gate: it
         // retires any wait armed here, logging a deferral that never happened.
         if scheduled, resumeTick == nil, waitForQuiet() { return }
+        guard rescanPlaylist() else { cancelIdleWait(); return }
         advance()
     }
 
@@ -974,6 +999,8 @@ final class Cycler {
             status.deferredSince = since
             StatusStore.save(status)
         }
+        // The folder can change while we wait, so the build no longer counts as a fresh scan.
+        playlistJustBuilt = false
         idleWait?.cancel()
         let work = DispatchWorkItem { [weak self] in self?.tick(scheduled: true) }
         idleWait = work
@@ -1005,7 +1032,7 @@ final class Cycler {
             return
         }
         reloadConfigIfChanged()
-        guard ensurePlaylist() != nil else { return }
+        guard rescanPlaylist() else { return }
         // Restarting the interval is only meaningful when one is running.
         if !config.paused { scheduleTimer() }
         advance()

@@ -34,6 +34,8 @@ public struct WallspanState: Codable {
     public var playlistDirectory: String?
     public var playlistOrder: [String]?
     public var playlistIndex: Int?
+    /// Whether `playlistOrder` is shuffled, so toggling shuffle does not resume the old walk.
+    public var playlistShuffled: Bool?
 
     public init() {}
 }

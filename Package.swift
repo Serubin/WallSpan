@@ -21,5 +21,6 @@ let package = Package(
             dependencies: ["CalibrationLattice"]
         ),
         .testTarget(name: "WallspanAppTests", dependencies: ["WallspanApp"]),
+        .testTarget(name: "WallspanCoreTests", dependencies: ["WallspanCore"]),
     ]
 )
