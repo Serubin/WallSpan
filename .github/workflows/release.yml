@@ -22,10 +22,6 @@ on:
         description: Allow a version past the next patch, minor or major of the latest release
         type: boolean
         default: false
-      allow_unmerged:
-        description: Allow a ref that is not an ancestor of main
-        type: boolean
-        default: false
 
 permissions: {}
 
@@ -63,7 +59,6 @@ jobs:
           BASE: ${{ inputs.version }}
           KIND: ${{ inputs.kind }}
           ALLOW_JUMP: ${{ inputs.allow_jump }}
-          ALLOW_UNMERGED: ${{ inputs.allow_unmerged }}
         run: |
           set -euo pipefail
 
@@ -128,12 +123,10 @@ jobs:
             exit 1
           fi
 
-          if [ "$ALLOW_UNMERGED" != true ]; then
-            git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
-            if ! git merge-base --is-ancestor "$SHA" origin/main; then
-              echo "::error::$SHA is not an ancestor of main; re-run with allow_unmerged to override"
-              exit 1
-            fi
+          git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
+          if ! git merge-base --is-ancestor "$SHA" origin/main; then
+            echo "::error::$SHA is not an ancestor of main; merge it before releasing it"
+            exit 1
           fi
 
           {
@@ -156,7 +149,7 @@ jobs:
 
   build:
     needs: resolve
-    runs-on: macos-latest
+    runs-on: local-release
     permissions:
       contents: read
     steps:
@@ -204,7 +197,7 @@ jobs:
   sign:
     needs: [resolve, build]
     if: needs.resolve.outputs.channel != 'unsigned'
-    runs-on: macos-latest
+    runs-on: local-release
     timeout-minutes: 120
     # Approval and a main-only branch rule guard this environment's secrets. They reach argv
     # and disk below, which assumes an ephemeral GitHub-hosted runner.
@@ -487,8 +480,6 @@ jobs:
           SLUG="${VERSION//+/.}"
           NAME="wallspan-$SLUG-universal"
           ZIP="Wallspan-$SLUG.zip"
-          # An allow_unmerged SHA may be on no branch the checkout fetched.
-          git fetch --no-tags origin "$SHA"
           {
             if [ "$CHANNEL" = beta ]; then
               cat <<BANNER
