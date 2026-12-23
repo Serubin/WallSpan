@@ -401,9 +401,10 @@ func cmdSystem() throws {
     if jsonMode { emit(all.map(Contract.SystemWallpaperReport.init), as: "systemWallpapers") }
     let width = all.map(\.name.count).max() ?? 0
     for w in all {
-        let state = w.isLocal ? "" : "  (not downloaded: pick it once in System Settings > Wallpaper)"
+        let tail = w.path.map { "  \($0.path)" }
+            ?? "  (not downloaded: pick it once in System Settings > Wallpaper)"
         print("\(w.name.padding(toLength: width, withPad: " ", startingAt: 0))  "
-              + "\(w.kind.rawValue.padding(toLength: 7, withPad: " ", startingAt: 0))\(state)")
+              + "\(w.kind.rawValue.padding(toLength: 7, withPad: " ", startingAt: 0))\(tail)")
     }
 }
 
@@ -411,6 +412,8 @@ func cmdPreview() throws {
     guard let p = args.positionals.first else { fail("usage: wallspan preview <image> -o <out.png>") }
     let image = expand(p)
     let out = expand(args.value("out", "o") ?? "wallspan-preview.png")
+    // Metadata only; rejects an over-limit file before anything is decoded or written.
+    let dynamic = try DynamicWallpaper.detect(image)
     let layout = try PhysicalLayoutStore.current()
     let source = try ImageLoader.load(image, covering: decodeTarget(layout))
     guard let preview = SpanRenderer.renderPreview(source: source.image, layout: layout) else {
@@ -418,7 +421,7 @@ func cmdPreview() throws {
     }
     try WallpaperApplier.writePNG(preview, to: out)
     print("\(describe(source))")
-    if let dynamic = try DynamicWallpaper.detect(image) {
+    if let dynamic {
         print("dynamic wallpaper (\(dynamic.frameCount) frames, \(dynamic.tagNames.joined(separator: ", "))): "
               + "preview shows frame 0; apply keeps every frame")
     }

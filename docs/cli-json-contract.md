@@ -134,7 +134,7 @@ countdown for a cycler that died an hour ago.
 
 `systemWallpapers` is an array of `{name, kind, local, path}`. `kind` is `dynamic`, `static`
 or `video`; only the first two can be applied. `local` is false when macOS has not
-downloaded the wallpaper, and `path` is then `null`. A caller that ignores `kind` values it
+downloaded the wallpaper, and `path` is then `null`; the key is always present. A caller that ignores `kind` values it
 does not know stays correct. `apply --system` takes `name`.
 
 Both additions leave `schema` at 1. A caller feature-detects `system` in

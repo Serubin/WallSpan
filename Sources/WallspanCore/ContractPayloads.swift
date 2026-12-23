@@ -348,5 +348,14 @@ extension Contract {
             local = w.isLocal
             path = w.path?.path
         }
+
+        // Synthesized encoding drops a nil `path`; the contract promises an explicit null.
+        public func encode(to encoder: Encoder) throws {
+            var c = encoder.container(keyedBy: CodingKeys.self)
+            try c.encode(name, forKey: .name)
+            try c.encode(kind, forKey: .kind)
+            try c.encode(local, forKey: .local)
+            try c.encode(path, forKey: .path)
+        }
     }
 }
