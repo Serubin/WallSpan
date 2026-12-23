@@ -14,6 +14,7 @@ public struct RenderedScreen {
 /// The source is aspect-filled into the *physical* union of the panels' active areas and
 /// each panel samples the mm sub-rect it occupies; content in a bezel gap is rendered and
 /// discarded. The mapping is global, so a seam is exact even across differing density.
+/// `renderDisplay` is the per-display entry point; `render` is it applied to every display.
 public enum SpanRenderer {
     static let colorSpace = CGColorSpace(name: CGColorSpace.sRGB)!
 
@@ -62,8 +63,7 @@ public enum SpanRenderer {
     }
 
     /// Where the aspect-filled source sits inside the union, in the union's own units.
-    /// Shared by render/preview/verify so they cannot drift.
-    public static func placement(source: CGSize, union: CGRect) -> CGRect {
+    private static func placement(source: CGSize, union: CGRect) -> CGRect {
         let scale = max(union.width / source.width, union.height / source.height)
         let fitted = CGSize(width: source.width * scale, height: source.height * scale)
         return CGRect(
@@ -73,9 +73,7 @@ public enum SpanRenderer {
         )
     }
 
-    /// The rect, in this display's pixel space, into which the whole source is drawn.
-    /// `MappingVerifier` inverts this rather than reimplementing it.
-    public static func drawRect(
+    private static func drawRect(
         placedMM: CGRect, display: DisplayInfo, placement p: Placement
     ) -> CGRect {
         let sx = CGFloat(display.pixelWidth) / p.sizeMM.width
@@ -88,52 +86,53 @@ public enum SpanRenderer {
         )
     }
 
-    /// `debugOffset` (millimetres) deliberately misaligns every display after the first,
-    /// so a self-test can prove its metric detects a broken render.
-    public static func render(
-        source: CGImage, layout: PhysicalLayout, debugOffset: CGPoint = .zero
-    ) -> [RenderedScreen] {
-        let srcSize = CGSize(width: source.width, height: source.height)
-        let placedMM = placement(source: srcSize, union: layout.unionMM)
-        let firstUUID = layout.entries.first?.placement.uuid
-
-        let space = renderSpace(for: source)
-        return layout.entries.compactMap { entry in
-            renderScreen(source: source, placedMM: placedMM, entry: entry, space: space,
-                         debugOffset: debugOffset, firstUUID: firstUUID)
+    /// The rect, in `display`'s pixel space, into which the whole source is drawn: the source
+    /// aspect-filled into `layout.unionMM`, then mapped through the display's placement.
+    /// This is the only per-display placement; `MappingVerifier` inverts it.
+    /// `debugOffset` (millimetres) shifts every display except `layout.entries.first`.
+    public static func drawRect(
+        sourceSize: CGSize, layout: PhysicalLayout, display: DisplayInfo,
+        placement p: Placement, debugOffset: CGPoint = .zero
+    ) -> CGRect {
+        var placedMM = placement(source: sourceSize, union: layout.unionMM)
+        if debugOffset != .zero, p.uuid != layout.entries.first?.placement.uuid {
+            placedMM = placedMM.offsetBy(dx: -debugOffset.x, dy: -debugOffset.y)
         }
+        return drawRect(placedMM: placedMM, display: display, placement: p)
     }
 
-    /// One display's crop of `source`, for callers that render a display at a time.
-    public static func render(
-        source: CGImage, layout: PhysicalLayout,
-        entry: (display: DisplayInfo, placement: Placement)
+    /// One display's crop of `source`, always placed against the full `layout`'s physical
+    /// union so it matches that display's slice of a full-layout render.
+    ///
+    /// Returns nil if `uuid` is not in `layout`, if it appears more than once (the crop would
+    /// be ambiguous), or if the bitmap cannot be allocated. `debugOffset` is for
+    /// `MappingVerifier.selfTest` only.
+    public static func renderDisplay(
+        source: CGImage, layout: PhysicalLayout, uuid: String, debugOffset: CGPoint = .zero
     ) -> RenderedScreen? {
-        let srcSize = CGSize(width: source.width, height: source.height)
-        return renderScreen(
-            source: source, placedMM: placement(source: srcSize, union: layout.unionMM),
-            entry: entry, space: renderSpace(for: source), debugOffset: .zero, firstUUID: nil)
-    }
-
-    private static func renderScreen(
-        source: CGImage, placedMM: CGRect,
-        entry: (display: DisplayInfo, placement: Placement),
-        space: CGColorSpace, debugOffset: CGPoint, firstUUID: String?
-    ) -> RenderedScreen? {
-        let (display, p) = (entry.display, entry.placement)
-        guard let ctx = context(pixelWidth: display.pixelWidth,
-                                pixelHeight: display.pixelHeight, colorSpace: space)
+        let matches = layout.entries.filter { $0.placement.uuid == uuid }
+        guard matches.count == 1, let (display, p) = matches.first else { return nil }
+        guard let ctx = context(pixelWidth: display.pixelWidth, pixelHeight: display.pixelHeight,
+                                colorSpace: renderSpace(for: source))
         else { return nil }
         ctx.interpolationQuality = .high
 
-        var effective = placedMM
-        if debugOffset != .zero, p.uuid != firstUUID {
-            effective = placedMM.offsetBy(dx: -debugOffset.x, dy: -debugOffset.y)
-        }
-        ctx.draw(source, in: drawRect(placedMM: effective, display: display, placement: p))
+        ctx.draw(source, in: drawRect(
+            sourceSize: CGSize(width: source.width, height: source.height),
+            layout: layout, display: display, placement: p, debugOffset: debugOffset))
 
         guard let out = ctx.makeImage() else { return nil }
         return RenderedScreen(display: display, placement: p, image: out)
+    }
+
+    /// Every display's crop of `source`, in layout order. `debugOffset` is as in `renderDisplay`.
+    public static func render(
+        source: CGImage, layout: PhysicalLayout, debugOffset: CGPoint = .zero
+    ) -> [RenderedScreen] {
+        layout.entries.compactMap {
+            renderDisplay(source: source, layout: layout, uuid: $0.placement.uuid,
+                          debugOffset: debugOffset)
+        }
     }
 
     /// Renders the physical union with each panel outlined and everything the panels do
