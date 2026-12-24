@@ -83,6 +83,16 @@ final class PlaylistTests: XCTestCase {
 
     // MARK: - reconcile, sequential
 
+    func testUnconsumeGivesBackOnlyTheLastEntry() throws {
+        touch("a.png", "b.png")
+        var p = try Playlist(directory: dir, recursive: false, shuffled: false, resuming: nil)
+        let first = p.next(), second = p.next()
+        p.unconsume(first)
+        XCTAssertEqual(p.index, 2, "only the last entry consumed can be given back")
+        p.unconsume(second)
+        XCTAssertEqual(p.next(), second)
+    }
+
     func testUnchangedDirectoryIsANoOp() throws {
         touch("a.jpg", "b.jpg")
         var p = try Playlist(directory: dir, recursive: false, shuffled: false, resuming: nil)

@@ -11,11 +11,13 @@ public enum WallpaperError: Error, CustomStringConvertible {
     case notFound(name: String)
     case ambiguous(name: String, candidates: [String])
     case renderFailed(String)
+    case cancelled
 
     public var description: String {
         switch self {
         case .unsupported(let why): return why
         case .renderFailed(let why): return why
+        case .cancelled: return "render cancelled"
         case .notDownloaded(let name):
             return "\"\(name)\" is not downloaded. Pick it once in System Settings > Wallpaper "
                 + "so macOS fetches it, then run this again. wallspan never downloads anything."

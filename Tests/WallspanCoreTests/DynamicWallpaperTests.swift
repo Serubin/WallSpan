@@ -396,6 +396,96 @@ extension DynamicWallpaperTests {
         }
     }
 
+    /// A stand-in render child. `body` is the shell it runs after leaving a temp file beside `dest`.
+    private func stubChild(dest: URL, body: String) throws -> URL {
+        let exe = dir.appendingPathComponent("stub-\(UUID().uuidString).sh")
+        let partial = dest.deletingLastPathComponent().appendingPathComponent(".\(dest.lastPathComponent).partial")
+        try "#!/bin/sh\n: > '\(partial.path)'\n\(body)\n".write(to: exe, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: exe.path)
+        return exe
+    }
+
+    private func runCancellable(
+        _ exe: URL, dest: URL, cancellation: RenderCancellation
+    ) -> (done: XCTestExpectation, outcome: () -> Error?) {
+        let done = expectation(description: "runChild returned")
+        var thrown: Error?
+        DispatchQueue.global().async {
+            do { _ = try DynamicWallpaper.runChild(
+                exe, input: Data(count: 16), dest: dest, timeout: 300, cancellation: cancellation) }
+            catch { thrown = error }
+            done.fulfill()
+        }
+        return (done, { thrown })
+    }
+
+    func testCancelStopsChildAndLeavesNoFile() throws {
+        let dest = dir.appendingPathComponent("screen_x.heic")
+        let exe = try stubChild(dest: dest, body: "exec sleep 60")
+        let cancellation = RenderCancellation()
+        let (done, outcome) = runCancellable(exe, dest: dest, cancellation: cancellation)
+        Thread.sleep(forTimeInterval: 0.5)
+
+        let start = Date()
+        cancellation.cancel()
+        wait(for: [done], timeout: 7)
+        XCTAssertLessThan(Date().timeIntervalSince(start), 7)
+        guard case WallpaperError.cancelled? = outcome() else { return XCTFail("\(String(describing: outcome()))") }
+        let left = try FileManager.default.contentsOfDirectory(atPath: dir.path).filter { $0.contains("screen_x") }
+        XCTAssertEqual(left, [])
+    }
+
+    func testCancelDoesNotBlockCaller() throws {
+        let dest = dir.appendingPathComponent("screen_y.heic")
+        let exe = try stubChild(dest: dest, body: "trap '' TERM\nwhile :; do sleep 1; done")
+        let cancellation = RenderCancellation()
+        let (done, outcome) = runCancellable(exe, dest: dest, cancellation: cancellation)
+        Thread.sleep(forTimeInterval: 0.5)
+
+        let start = Date()
+        cancellation.cancel()
+        XCTAssertLessThan(Date().timeIntervalSince(start), 0.1)
+        // The child ignores SIGTERM, so it is gone only once the grace after the cancel ends.
+        wait(for: [done], timeout: 8)
+        XCTAssertLessThan(Date().timeIntervalSince(start), 8)
+        guard case WallpaperError.cancelled? = outcome() else { return XCTFail("\(String(describing: outcome()))") }
+    }
+
+    func testCancelledBeforeStartNeverLaunches() throws {
+        let cancellation = RenderCancellation()
+        cancellation.cancel()
+        XCTAssertThrowsError(try DynamicWallpaper.runChild(
+            URL(fileURLWithPath: "/usr/bin/true"), input: Data(), dest: dir.appendingPathComponent("a.heic"),
+            timeout: 30, cancellation: cancellation)
+        ) {
+            guard case WallpaperError.cancelled = $0 else { return XCTFail("\($0)") }
+        }
+    }
+
+    func testCachedResultsProbeNeverRenders() throws {
+        let source = try makeHEIC("dyn.heic", frames: 2, tags: ["apr"])
+        let layout = try layout()
+        let renders = dir.appendingPathComponent("rendered", isDirectory: true)
+        func probe() -> [ApplyResult]? {
+            WallpaperApplier.cachedResults(source: source, layout: layout, kind: .heic, renderDirectory: renders)
+        }
+
+        XCTAssertNil(probe())
+        XCTAssertFalse(FileManager.default.fileExists(atPath: renders.path), "a miss must create nothing")
+
+        let set = renders.appendingPathComponent(
+            WallpaperApplier.renderKey(source: source, layout: layout, kind: .heic), isDirectory: true)
+        try FileManager.default.createDirectory(at: set, withIntermediateDirectories: true)
+        try Data().write(to: set.appendingPathComponent("screen_uuid-1.heic"))
+        XCTAssertNil(probe(), "one display's file is not a set")
+
+        try Data().write(to: set.appendingPathComponent("screen_uuid-2.heic"))
+        let hit = try XCTUnwrap(probe())
+        XCTAssertEqual(hit.map(\.display.id).sorted(), [1, 2])
+        XCTAssertTrue(hit.allSatisfy(\.cached))
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: set.path).count, 2)
+    }
+
     func testJobRoundTripsAndRefusesForeignDestination() throws {
         let source = try makeHEIC("dyn.heic", frames: 2, tags: ["apr"])
         let info = try XCTUnwrap(DynamicWallpaper.detect(source))

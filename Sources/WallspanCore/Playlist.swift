@@ -113,6 +113,11 @@ public struct Playlist {
         return url
     }
 
+    /// Takes back the entry `next()` just returned, if it is still the last one consumed.
+    public mutating func unconsume(_ url: URL) {
+        if index > 0, index <= order.count, order[index - 1] == url { index -= 1 }
+    }
+
     public func persist(into state: inout WallspanState) {
         state.playlistDirectory = directory.path
         state.playlistOrder = order.map(\.path)

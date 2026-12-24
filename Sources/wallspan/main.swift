@@ -134,7 +134,7 @@ func errorCode(for error: Error) -> JSONOutput.ErrorCode {
         case .notDownloaded: return .systemWallpaperNotDownloaded
         case .notFound: return .systemWallpaperNotFound
         case .ambiguous: return .badArgument
-        case .renderFailed: return .renderFailed
+        case .renderFailed, .cancelled: return .renderFailed
         }
     default:
         return .internalError
@@ -259,21 +259,22 @@ func snapshotOriginalIfNeeded(_ state: inout WallspanState) {
     state.originalWallpaper = WallpaperApplier.currentWallpapers()
 }
 
-/// Renders and applies one image. Deliberately does NOT touch persisted state: the caller
-/// owns it, so there is exactly one load/save per operation.
-///
-/// `displays` restricts the *set* step to those placement UUIDs; nil means every display.
-/// Rendering is never restricted - `materialize` keys its cache on the whole layout's
-/// fingerprint and sweeps files the layout does not name, so a partial render set would
-/// thrash it.
-@discardableResult
-func applyOnce(
-    image: URL, layout: PhysicalLayout, dryRun: Bool, quiet: Bool = false,
-    displays: Set<String>? = nil
-) throws -> [ApplyResult] {
-    // A --json caller is parsing one object off stdout; prose interleaved with it is not
-    // parseable, so every commentary path below is off in JSON mode whatever the caller asked.
-    let quiet = quiet || jsonMode
+/// What the render step produced: the files, plus what the commit step prints about them.
+struct RenderedSet {
+    var image: URL
+    var dynamic: DynamicWallpaper.Info?
+    var results: [ApplyResult]
+    var loaded: SourceImage?
+    var renderPeak = 0
+    var renderEstimate = 0
+}
+
+/// Detects, checks memory and materializes the render set; safe off the main thread.
+/// Always the whole layout: a partial set would thrash `materialize`'s fingerprint-keyed cache.
+func renderStep(
+    image: URL, layout: PhysicalLayout, cancellation: RenderCancellation? = nil
+) throws -> RenderedSet {
+    try cancellation?.check()
     var loaded: SourceImage?
     let dynamic = try DynamicWallpaper.detect(image)
     let rendered: [ApplyResult]
@@ -284,19 +285,42 @@ func applyOnce(
         // render of it exists.
         renderEstimate = try DynamicWallpaper.checkMemory(
             source: image, info: dynamic, layout: layout, decodeTarget: target)
-        rendered = try WallpaperApplier.materializeDynamic(source: image, layout: layout) { entry, url in
+        rendered = try WallpaperApplier.materializeDynamic(
+            source: image, layout: layout, cancellation: cancellation
+        ) { entry, url in
             let report = try DynamicWallpaper.renderInChild(
-                source: image, info: dynamic, layout: layout, entry: entry, covering: target, to: url)
+                source: image, info: dynamic, layout: layout, entry: entry, covering: target,
+                to: url, cancellation: cancellation)
             renderPeak = max(renderPeak, report.peakRSS ?? 0)
         }
     } else {
         rendered = try WallpaperApplier.materialize(source: image, layout: layout) {
+            try cancellation?.check()
             let (source, screens) = try renderSpan(image: image, layout: layout)
             guard !screens.isEmpty else { throw ApplyError.pngEncodeFailed(image) }
             loaded = source
             return screens
         }
+        // An in-process render cannot be interrupted; its result is dropped here instead.
+        try cancellation?.check()
     }
+    return RenderedSet(
+        image: image, dynamic: dynamic, results: rendered, loaded: loaded,
+        renderPeak: renderPeak, renderEstimate: renderEstimate)
+}
+
+/// Filters to `displays`, reports, and sets the wallpaper. Runs on the main thread.
+///
+/// `displays` restricts the *set* step to those placement UUIDs; nil means every display.
+@discardableResult
+func commitStep(
+    _ set: RenderedSet, layout: PhysicalLayout, dryRun: Bool, quiet: Bool = false,
+    displays: Set<String>? = nil
+) throws -> [ApplyResult] {
+    // A --json caller is parsing one object off stdout; prose interleaved with it is not
+    // parseable, so every commentary path below is off in JSON mode whatever the caller asked.
+    let quiet = quiet || jsonMode
+    let rendered = set.results
     var results = rendered
     if let wanted = displays {
         let ids = Set(layout.entries.filter { wanted.contains($0.placement.uuid) }
@@ -309,11 +333,11 @@ func applyOnce(
         }
     }
     if !quiet {
-        if let loaded { print("  \(describe(loaded))") }
-        if let dynamic {
+        if let loaded = set.loaded { print("  \(describe(loaded))") }
+        if let dynamic = set.dynamic {
             let memory = rendered.allSatisfy(\.cached)
                 ? "render memory: cached"
-                : "render memory peak \(renderPeak >> 20) MiB, estimate \(renderEstimate >> 20) MiB "
+                : "render memory peak \(set.renderPeak >> 20) MiB, estimate \(set.renderEstimate >> 20) MiB "
                     + "(limit \(DynamicWallpaper.memoryLimit >> 20) MiB per render process)"
             print("  dynamic HEIC: \(dynamic.frameCount) frames "
                   + "(\(dynamic.tagNames.joined(separator: ", "))); \(memory)")
@@ -337,6 +361,17 @@ func applyOnce(
     try WallpaperApplier.apply(results)
     if !quiet { print("  applied and verified on \(results.count) display(s)") }
     return results
+}
+
+/// Renders and applies one image, back to back. Deliberately does NOT touch persisted state:
+/// the caller owns it, so there is exactly one load/save per operation.
+@discardableResult
+func applyOnce(
+    image: URL, layout: PhysicalLayout, dryRun: Bool, quiet: Bool = false,
+    displays: Set<String>? = nil
+) throws -> [ApplyResult] {
+    let set = try renderStep(image: image, layout: layout)
+    return try commitStep(set, layout: layout, dryRun: dryRun, quiet: quiet, displays: displays)
 }
 
 // MARK: - subcommands
@@ -790,6 +825,21 @@ struct CycleOverrides {
     }
 }
 
+/// Why a render was asked for, which decides what its commit records.
+enum ApplyOrigin {
+    /// A playlist entry was consumed; `fromTick` is false for `next`.
+    case advance(position: String, fromTick: Bool)
+    /// `current` re-rendered for a new arrangement.
+    case layout
+    /// `current` had no render on disk for a Space that needs it.
+    case space
+
+    var isAdvance: Bool {
+        if case .advance = self { return true }
+        return false
+    }
+}
+
 /// Held globally because CGDisplayRegisterReconfigurationCallback takes a C function
 /// pointer, which cannot capture context.
 final class Cycler {
@@ -811,11 +861,22 @@ final class Cycler {
     var retryWork: DispatchWorkItem?
     /// Set by a build, so the rescan in the same tick can skip a scan it just did.
     var playlistJustBuilt = false
-    /// True while an apply is in flight. Needed because the read-back now turns the run
-    /// loop instead of blocking it, so a timer or a queued block can land mid-apply. Every
-    /// path that applies goes through `apply(_:layout:)` to hold it, or two applies
-    /// interleave on the same screens.
+    /// True while a commit is in flight; its read-back turns the run loop, so other work
+    /// can land mid-commit. Held only by `commitRendered`.
     var applying = false
+    /// The image being rendered, with why; `current` stays what is on screen until it commits.
+    var pendingImage: URL?
+    var pendingOrigin: ApplyOrigin?
+    /// A `next` that arrived mid-commit; runs once the commit ends.
+    var pendingNext = false
+    var drawn = DrawnLayout()
+    /// One tick that arrived mid-render or mid-commit, with its `scheduled` flag.
+    var coalescedTick: Bool?
+    /// A Space arrival is waiting on a render; it re-runs once that settles.
+    var spaceRerun = false
+    lazy var renders = RenderCoordinator<RenderedSet>(
+        isCommitting: { [unowned self] in self.applying },
+        log: { [unowned self] in print("[\(self.timestamp())] \($0)") })
     /// Separate from `debounce`, or a display change would cancel a pending Space follow.
     var spaceDebounce: DispatchWorkItem?
     /// Which `(display, Space)` pairs already hold `current`, so a switch back to a Space
@@ -874,11 +935,17 @@ final class Cycler {
         let fresh = overrides.applied(to: ConfigStore.load())
         guard fresh != config else { return }
         let oldInterval = interval, oldDir = config.playlistDirectory, oldShuffle = config.shuffle
-        let wasPaused = config.paused
+        let wasPaused = config.paused, oldRecursive = config.recursive
         config = fresh
 
         if fresh.paused != wasPaused {
             print("[\(timestamp())] config changed: \(fresh.paused ? "paused" : "resumed")")
+            // Pause governs the schedule, so it drops only a render a tick started.
+            if fresh.paused, case .advance(_, true)? = pendingOrigin {
+                // The entry was never shown, so resume starts with it.
+                if let img = pendingImage { playlist?.unconsume(img) }
+                cancelRender("paused")
+            }
             // Resuming waits for the next tick otherwise, which on an hourly interval means
             // an hour of looking broken. Restart the clock from now and change immediately.
             if !fresh.paused {
@@ -891,6 +958,10 @@ final class Cycler {
                 resumeTick = work
                 DispatchQueue.main.async(execute: work)
             }
+        }
+        if fresh.playlistDirectory != oldDir || fresh.shuffle != oldShuffle
+            || fresh.recursive != oldRecursive, pendingOrigin?.isAdvance == true {
+            cancelRender("playlist changed")
         }
         if fresh.playlistDirectory != oldDir || fresh.shuffle != oldShuffle
             || fresh.recursive != playlist?.recursiveScan {
@@ -979,30 +1050,165 @@ final class Cycler {
         return true
     }
 
-    /// The cycler's only route to `applyOnce`, so `applying` cannot be bypassed.
-    /// Saves and restores rather than clearing, so a caller already holding the flag
-    /// (`advance`) still holds it when this returns.
-    /// Returns the failure, if any, so the caller can put it in `status.json` — a front-end
-    /// has no other way to see it, and the agent cannot raise a prompt.
-    @discardableResult
-    func apply(
-        _ image: URL, layout: PhysicalLayout, displays: Set<String>? = nil
-    ) -> String? {
-        let wasApplying = applying
+    /// Drops the render in flight without starting another.
+    func cancelRender(_ reason: String) {
+        guard pendingImage != nil else { return }
+        renders.cancelCurrent()
+        pendingImage = nil
+        pendingOrigin = nil
+        print("[\(timestamp())] \(reason): render cancelled")
+        repairLayout()
+        DispatchQueue.main.async { [weak self] in self?.flushDeferred() }
+    }
+
+    /// Re-renders `current` when the render that carried a layout change did not land.
+    func repairLayout() {
+        guard let img = current, drawn.needsRepair(
+            hasImage: true, renderPending: pendingImage != nil, layout: layout.fingerprint
+        ) else { return }
+        startApply(image: img, layout: layout, origin: .layout)
+    }
+
+    /// Holds `applying` across a commit, then lets a held render completion and any work
+    /// that arrived meanwhile run. Nested calls leave the outer one in charge.
+    func holdingApply<T>(_ body: () -> T) -> T {
+        let was = applying
         applying = true
-        defer { applying = wasApplying }
-        do {
-            try applyOnce(image: image, layout: layout, dryRun: false, quiet: true,
-                          displays: displays)
-            return nil
-        } catch {
-            FileHandle.standardError.write("  failed: \(error)\n".data(using: .utf8)!)
-            return "\(error)"
+        defer {
+            applying = was
+            if !was {
+                renders.commitEnded()
+                DispatchQueue.main.async { [weak self] in self?.flushDeferred() }
+            }
+        }
+        return body()
+    }
+
+    /// Runs what was coalesced or queued while a render or commit was busy.
+    func flushDeferred() {
+        guard !applying, !renders.isRendering else { return }
+        if pendingNext {
+            pendingNext = false
+            print("[\(timestamp())] next: running after the previous apply")
+            advanceNow()
+        } else if let scheduled = coalescedTick {
+            coalescedTick = nil
+            tick(scheduled: scheduled)
+        }
+        if spaceRerun, !applying, !renders.isRendering {
+            spaceRerun = false
+            spaceChanged()
         }
     }
 
-    /// Re-runs a tick that landed mid-apply. Single-flight, like `retryWork`.
-    var deferredTick: DispatchWorkItem?
+    /// Sets a rendered set on screen, records coverage for the front Spaces it reached, and
+    /// returns the failure, if any, for `status.json`. Other Spaces are applied on arrival.
+    @discardableResult
+    func commitRendered(
+        _ set: RenderedSet, layout: PhysicalLayout, displays: Set<String>? = nil
+    ) -> String? {
+        holdingApply {
+            // Read here, not before the render: the read-back turns the run loop for up to
+            // five seconds, and afterwards the front Space may be one never set.
+            let reached = frontSpaces()
+            let epoch = coverageEpoch
+            do {
+                try commitStep(set, layout: layout, dryRun: false, quiet: true, displays: displays)
+            } catch {
+                FileHandle.standardError.write("  failed: \(error)\n".data(using: .utf8)!)
+                return "\(error)"
+            }
+            guard epoch == coverageEpoch else { return nil }
+            for key in reached where displays?.contains(key.display) ?? true {
+                coverage.record(display: key.display, space: key.space)
+            }
+            return nil
+        }
+    }
+
+    /// The cycler's only route to a render: off the main thread, with the commit back on it
+    /// only if nothing newer was asked for meanwhile.
+    func startApply(
+        image: URL, layout: PhysicalLayout, displays: Set<String>? = nil, origin: ApplyOrigin
+    ) {
+        pendingImage = image
+        pendingOrigin = origin
+        renders.request(
+            work: { cancel in try renderStep(image: image, layout: layout, cancellation: cancel) },
+            commit: { [weak self] result in
+                self?.finishApply(result, image: image, layout: layout, displays: displays, origin: origin)
+            })
+    }
+
+    func finishApply(
+        _ result: Result<RenderedSet, Error>, image: URL, layout: PhysicalLayout,
+        displays: Set<String>?, origin: ApplyOrigin
+    ) {
+        pendingImage = nil
+        pendingOrigin = nil
+        defer { DispatchQueue.main.async { [weak self] in self?.flushDeferred() } }
+        // The arrangement changed after this render started; it was drawn for the old one.
+        guard layout.fingerprint == self.layout.fingerprint else {
+            print("[\(timestamp())] layout changed during render, re-rendering")
+            startApply(image: image, layout: self.layout, displays: displays, origin: origin)
+            return
+        }
+        var failure: String?
+        var rendered: RenderedSet?
+        switch result {
+        case .success(let set): rendered = set
+        case .failure(let error):
+            FileHandle.standardError.write("  failed: \(error)\n".data(using: .utf8)!)
+            failure = "\(error)"
+        }
+
+        switch origin {
+        case .advance(let position, _):
+            if let rendered {
+                current = image
+                // A new image makes every Space stale, including the ones this is about to cover.
+                coverage.clear()
+                coverage.setTTL(interval: interval)
+                // Persisted before the desktop changes: `originalWallpaper` is write-once and
+                // `currentWallpapers()` reads the live desktop, so later records our own render.
+                var state = StateStore.load()
+                if state.originalWallpaper == nil {
+                    snapshotOriginalIfNeeded(&state)
+                    try? StateStore.save(state)
+                }
+                failure = commitRendered(rendered, layout: layout)
+                if failure == nil { drawn.drew(layout.fingerprint) }
+            }
+            var status = StatusStore.load()
+            status.position = position
+            status.intervalSeconds = interval
+            if let failure {
+                // The desktop still shows whatever last succeeded, so currentImage and
+                // appliedAt keep pointing at that rather than at the image that failed.
+                status.lastError = failure
+            } else {
+                status.currentImage = image.path
+                status.appliedAt = Date()
+                status.lastError = nil
+            }
+            StatusStore.save(status)
+            // Reloaded: the run loop turned during the commit, so an earlier copy may be stale.
+            var after = StateStore.load()
+            // Optional-chained: the playlist can be cleared mid-render, and persisting the old
+            // position would write an index for a directory we have left.
+            playlist?.persist(into: &after)
+            try? StateStore.save(after)
+            if rendered == nil { repairLayout() }
+        case .layout:
+            if let rendered, commitRendered(rendered, layout: layout, displays: displays) == nil,
+               displays == nil {
+                drawn.drew(layout.fingerprint)
+            }
+        case .space:
+            // The set is on disk now; the arrival is re-run against it.
+            if rendered != nil { spaceRerun = true }
+        }
+    }
 
     /// The immediate change a resume triggers. Single-flight and cancelled by any advance,
     /// so it cannot stack with a manual `next`.
@@ -1011,24 +1217,14 @@ final class Cycler {
     /// `scheduled` marks the interval timer's own tick, the only one that may wait for the
     /// user to stop typing. A resume, a retry and startup all have someone waiting on them.
     func tick(scheduled: Bool = false) {
-        // Guarded here rather than in advance(): draining the run loop lets the tick Timer
-        // fire mid-apply, and ensurePlaylist() would then swap `playlist` out from under
-        // the apply still running - persisting a fresh playlist's index for the image the
-        // old one produced.
-        //
-        // Deferred, not dropped. `ensurePlaylist` is the only caller of `scheduleRetry`, so
-        // returning outright would end the backoff chain that keeps retrying an unavailable
-        // playlist directory - one retry landing inside a read-back and the folder is never
-        // looked at again. On the main path it would silently eat a tick whenever an apply
-        // overruns the interval, which is what the short interval in the test recipe does.
-        guard !applying else {
-            print("[\(timestamp())] tick deferred: previous apply still running")
-            deferredTick?.cancel()
-            // Carries `scheduled` through, or a tick that merely landed mid-apply would
-            // come back as an urgent one and skip the gate.
-            let work = DispatchWorkItem { [weak self] in self?.tick(scheduled: scheduled) }
-            deferredTick = work
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1, execute: work)
+        // Coalesced, not dropped: dropping a retry tick would end the unavailable-directory
+        // backoff chain. One tick runs when the render or commit settles.
+        guard !applying, !renders.isRendering else {
+            if coalescedTick == nil {
+                print("[\(timestamp())] tick deferred: previous apply still running")
+            }
+            // A tick someone is waiting on outranks a scheduled one.
+            coalescedTick = (coalescedTick ?? true) && scheduled
             return
         }
         reloadConfigIfChanged()
@@ -1040,7 +1236,7 @@ final class Cycler {
         // retires any wait armed here, logging a deferral that never happened.
         if scheduled, resumeTick == nil, waitForQuiet() { return }
         guard rescanPlaylist() else { cancelIdleWait(); return }
-        advance()
+        advance(fromTick: true)
     }
 
     /// True when this tick is now waiting on the user, re-arming itself until the user goes
@@ -1097,74 +1293,34 @@ final class Cycler {
     /// whenever the switch is on, which reads as a broken button rather than a policy.
     func advanceNow() {
         guard !applying else {
-            print("[\(timestamp())] next ignored: an apply is already running")
+            print("[\(timestamp())] next queued: an apply is already running")
+            pendingNext = true
             return
         }
         reloadConfigIfChanged()
         guard rescanPlaylist() else { return }
         // Restarting the interval is only meaningful when one is running.
         if !config.paused { scheduleTimer() }
-        advance()
+        advance(fromTick: false)
     }
 
-    func advance() {
+    /// Consumes a playlist entry and starts rendering it. A render already in flight is
+    /// superseded, and the entry it was for stays consumed.
+    func advance(fromTick: Bool) {
         guard playlist != nil else { return }
         // Whatever route got here satisfies a pending resume-triggered tick.
         resumeTick?.cancel()
         resumeTick = nil
+        coalescedTick = nil
         // And a pending idle wait: `next` or a resume arriving mid-wait is the change the
         // wait was holding, and leaving it armed would consume a second playlist entry.
         cancelIdleWait()
-        // Held across the whole of advance(), not just the apply: the playlist entry is
-        // consumed here, and consuming it must be inside the same guarded window that the
-        // apply is, or a re-entrant tick could take a second entry.
-        applying = true
-        defer { applying = false }
-        // Mutated in place, not through a local copy written back on exit: `playlist` can
-        // be set to nil while this is running (reloadConfigIfChanged does exactly that when
-        // the directory changes), and a deferred write-back would resurrect the stale copy
-        // still pointing at the old folder.
         let image = playlist!.next()
         // After next(), index is the 1-based position of the item just returned; reading
         // it before misreports the wraparound tick.
         let position = "\(playlist!.index)/\(playlist!.order.count)"
-        current = image
-        // A new image makes every Space stale, including the ones this is about to cover.
-        coverage.clear()
-        coverage.setTTL(interval: interval)
         print("[\(timestamp())] \(position)  \(image.lastPathComponent)")
-
-        // Snapshot BEFORE applying, and persist before the desktop changes:
-        // `currentWallpapers()` reads the live desktop and `originalWallpaper` is
-        // write-once, so capturing it later records our own render, permanently.
-        var state = StateStore.load()
-        if state.originalWallpaper == nil {
-            snapshotOriginalIfNeeded(&state)
-            try? StateStore.save(state)
-        }
-
-        let failure = applyAndRecord(image, layout: layout)
-        var status = StatusStore.load()
-        status.position = position
-        status.intervalSeconds = interval
-        if let failure {
-            // The desktop still shows whatever last succeeded, so currentImage and
-            // appliedAt keep pointing at that rather than at the image that failed.
-            status.lastError = failure
-        } else {
-            status.currentImage = image.path
-            status.appliedAt = Date()
-            status.lastError = nil
-        }
-        StatusStore.save(status)
-
-        // Reload rather than reusing the copy from before the apply: the run loop turned
-        // in between, so that copy may be stale.
-        var after = StateStore.load()
-        // Optional-chained rather than forced: the playlist can be cleared mid-apply, and
-        // persisting the old position would write an index for a directory we have left.
-        playlist?.persist(into: &after)
-        try? StateStore.save(after)
+        startApply(image: image, layout: layout, origin: .advance(position: position, fromTick: fromTick))
     }
 
     /// Display arrangement or calibration changed: re-render the *current* image for the new
@@ -1187,7 +1343,10 @@ final class Cycler {
                   + "union \(Int(newLayout.unionMM.width))x\(Int(newLayout.unionMM.height))mm, re-rendering")
             // Spaces this apply cannot reach still hold the render for the old layout.
             self.invalidateCoverage("layout changed")
-            if let img = self.current { self.applyAndRecord(img, layout: newLayout) }
+            // A render in flight is replaced, keeping why it was asked for.
+            if let img = self.pendingImage ?? self.current {
+                self.startApply(image: img, layout: newLayout, origin: self.pendingOrigin ?? .layout)
+            }
         }
         debounce = work
         // Reconfiguration fires repeatedly per change; settle before reacting.
@@ -1207,28 +1366,20 @@ final class Cycler {
         }
     }
 
-    /// Applies, then records coverage for the Spaces the apply could actually reach.
-    ///
-    /// The snapshot is taken *before* the apply because the read-back turns the run loop
-    /// for up to five seconds: reading the front Spaces afterwards can name one the user
-    /// swiped to meanwhile, marking a Space covered that never received the image.
-    ///
-    /// Only the front Space per display, whatever `displays` asked for. A single
-    /// `setDesktopImageURL` cannot reach a Space that is not in front, so recording any
-    /// other would be a lie - and a Space left out simply gets applied when it is arrived
-    /// at, which is the whole contract of the follow.
-    @discardableResult
-    func applyAndRecord(
-        _ image: URL, layout: PhysicalLayout, displays: Set<String>? = nil
-    ) -> String? {
-        let reached = frontSpaces()
-        let epoch = coverageEpoch
-        let failure = apply(image, layout: layout, displays: displays)
-        guard failure == nil, epoch == coverageEpoch else { return failure }
-        for key in reached where displays?.contains(key.display) ?? true {
-            coverage.record(display: key.display, space: key.space)
+    /// Sets `img` on `displays` from files already on disk. Without them it waits for the
+    /// render in flight, or starts one, and the arrival re-runs once that has landed.
+    func reassert(_ img: URL, displays: Set<String>?) {
+        if let cached = WallpaperApplier.cachedResults(
+            source: img, layout: layout, kind: OutputKind.of(img)
+        ) {
+            commitRendered(
+                RenderedSet(image: img, dynamic: nil, results: cached, loaded: nil),
+                layout: layout, displays: displays)
+        } else if renders.isRendering {
+            spaceRerun = true
+        } else {
+            startApply(image: img, layout: layout, origin: .space)
         }
-        return nil
     }
 
     /// Re-applies the current image on arrival at a Space: `setDesktopImageURL` only ever
@@ -1252,7 +1403,7 @@ final class Cycler {
             // Cannot tell Spaces apart, so re-assert every display as before.
             guard SpaceTracker.isAvailable else {
                 print("[\(timestamp())] space changed -> \(img.lastPathComponent)")
-                self.applyAndRecord(img, layout: self.layout)
+                self.reassert(img, displays: nil)
                 return
             }
 
@@ -1283,7 +1434,7 @@ final class Cycler {
 
             print("[\(timestamp())] space changed -> \(img.lastPathComponent)"
                   + " on \(displays.count) of \(self.layout.entries.count) display(s)")
-            self.applyAndRecord(img, layout: self.layout, displays: displays)
+            self.reassert(img, displays: displays)
         }
         spaceDebounce = work
         // Outlasts the switch animation, and collapses a swipe across several Spaces.
@@ -1417,6 +1568,8 @@ func cmdCycle() throws {
 
     let sigint = DispatchSource.makeSignalSource(signal: SIGINT, queue: .main)
     sigint.setEventHandler {
+        // A render child outlives its parent otherwise, and a respawn would start a second.
+        RenderCancellation.killAllChildren()
         print("\nstopped. `wallspan restore` returns your previous wallpaper.")
         exit(0)
     }

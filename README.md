@@ -126,6 +126,8 @@ or Light/Dark) is spanned as a dynamic wallpaper. `apply` and `cycle` both do th
 nothing to turn on. Each display gets its own HEIC with every frame cropped for that
 display, and the metadata is copied across, so macOS keeps switching frames by itself.
 `--dry-run` writes those files and prints their paths and the frame count.
+`cycle` renders in the background, so it keeps following Spaces and config or display
+changes meanwhile, and drops a render that a newer change replaces.
 
 Anything else takes the usual PNG path, including a single-frame HEIC and a multi-frame one
 without that metadata. `preview` shows frame 0 only. Sources over 32 frames are refused.
