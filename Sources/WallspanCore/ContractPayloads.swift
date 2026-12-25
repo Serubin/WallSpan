@@ -341,21 +341,29 @@ extension Contract {
         /// False when macOS has not downloaded it; `path` is then null.
         public var local: Bool
         public var path: String?
+        /// `bundled`, `macos` or `wallspan`; null when `path` is.
+        public var source: String?
+        /// Where the app saves this wallpaper's download; null when it cannot be downloaded.
+        public var downloadPath: String?
 
         public init(_ w: SystemWallpaper) {
             name = w.name
             kind = w.kind.rawValue
             local = w.isLocal
             path = w.path?.path
+            source = w.source?.rawValue
+            downloadPath = w.downloadPath?.path
         }
 
-        // Synthesized encoding drops a nil `path`; the contract promises an explicit null.
+        // Synthesized encoding drops nil values; the contract promises an explicit null.
         public func encode(to encoder: Encoder) throws {
             var c = encoder.container(keyedBy: CodingKeys.self)
             try c.encode(name, forKey: .name)
             try c.encode(kind, forKey: .kind)
             try c.encode(local, forKey: .local)
             try c.encode(path, forKey: .path)
+            try c.encode(source, forKey: .source)
+            try c.encode(downloadPath, forKey: .downloadPath)
         }
     }
 }

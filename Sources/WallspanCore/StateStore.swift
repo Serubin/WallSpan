@@ -46,6 +46,11 @@ public enum StateStore {
             .appendingPathComponent("wallspan", isDirectory: true)
     }
 
+    /// Built-in wallpapers the menu bar app downloads, as `<mobileAssetID>.heic`. The CLI only reads it.
+    public static var systemWallpaperDirectory: URL {
+        supportDirectory.appendingPathComponent("system-wallpapers", isDirectory: true)
+    }
+
     public static var stateURL: URL { supportDirectory.appendingPathComponent("state.json") }
     public static var renderDirectory: URL {
         supportDirectory.appendingPathComponent("rendered", isDirectory: true)

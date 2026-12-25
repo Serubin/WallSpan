@@ -156,10 +156,19 @@ than a plain encode, roughly 5 to 15 seconds per 6K display depending on how bus
 is; later ones come from the cache.
 
 `wallspan system list` shows the wallpapers macOS ships, and `wallspan apply --system NAME`
-spans one by name (case-insensitive). Most are not on disk until you have picked them once
-in System Settings > Wallpaper, which makes macOS download them. wallspan only looks at what
-is already there and never touches the network. Asking for one that has not been
-downloaded says so. Video wallpapers, such as Sonoma Graphic, are not supported.
+spans one by name (case-insensitive). Most are not on disk until they are downloaded. wallspan
+looks for `<name>.heic` (the `mobileAssetID` in the wallpaper's `.madesktop`) in two folders:
+
+- `~/Library/Application Support/wallspan/system-wallpapers/`, which the Wallspan app downloads
+  into; wallspan's CLI only reads it.
+- `~/Library/Application Support/com.apple.mobileAssetDesktop/`, where macOS puts a wallpaper
+  after you pick it once in System Settings > Wallpaper. It does not exist until then.
+
+When both hold a usable copy, the wallspan folder wins: the app checked that copy, and macOS
+may remove or rewrite its own. A file that is partial, unreadable, not a HEIC, or a link
+leading out of its folder never counts; the other folder is tried, and with neither the
+wallpaper is "not downloaded", which `apply --system` says. The CLI never touches the
+network. Video wallpapers, such as Sonoma Graphic, are not supported.
 
 The wallpaper store is not edited: wallspan sets the per-display HEIC through the same
 call it uses for a PNG.
