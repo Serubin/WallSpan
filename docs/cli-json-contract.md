@@ -137,6 +137,12 @@ or `video`; only the first two can be applied. `local` is false when macOS has n
 downloaded the wallpaper, and `path` is then `null`; the key is always present. A caller that ignores `kind` values it
 does not know stays correct. `apply --system` takes `name`.
 
+`apply <path>.madesktop` resolves the descriptor by its file stem, exactly like
+`apply --system <stem>`, and never reads the file. `applied.image` is the resolved wallpaper,
+not the descriptor. A descriptor that cannot be applied fails with the same
+`system_wallpaper_not_downloaded` or `system_wallpaper_not_found` code as `--system`, and
+its `message` names the wallpaper and points to `--system`.
+
 Both additions leave `schema` at 1. A caller feature-detects `system` in
 `version`'s `commands`.
 
@@ -202,8 +208,8 @@ Codes are stable; `message` is not — never parse it.
 | `already_running` | another `cycle` holds the lock |
 | `render_failed` | decode or render failed |
 | `unsupported_wallpaper` | a video wallpaper, or a dynamic one over the 32-frame limit or the 2 GiB render-memory limit |
-| `system_wallpaper_not_downloaded` | a macOS wallpaper that is not on disk yet; the user picks it once in System Settings > Wallpaper |
-| `system_wallpaper_not_found` | no macOS wallpaper has that name |
+| `system_wallpaper_not_downloaded` | a macOS wallpaper that is not on disk yet, from `apply --system` or `apply <path>.madesktop`; the user picks it once in System Settings > Wallpaper |
+| `system_wallpaper_not_found` | no macOS wallpaper has that name, from `apply --system` or `apply <path>.madesktop` |
 | `internal_error` | anything else — show `message`, do not branch on it |
 
 ## Checking it

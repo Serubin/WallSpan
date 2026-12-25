@@ -128,6 +128,8 @@ func errorCode(for error: Error) -> JSONOutput.ErrorCode {
         return .internalError
     case is InstanceLock.LockError:
         return .alreadyRunning
+    case let e as DescriptorError:
+        return errorCode(for: e.underlying)
     case let e as WallpaperError:
         switch e {
         case .unsupported: return .unsupportedWallpaper
@@ -407,8 +409,8 @@ func cmdVersion() {
 }
 
 func cmdApply() throws {
-    let usage = "usage: wallspan apply <image> [--dry-run]  |  wallspan apply --system <name> [--dry-run]"
-    let image: URL
+    let usage = "usage: wallspan apply <image|file.madesktop> [--dry-run]  |  wallspan apply --system <name> [--dry-run]"
+    var image: URL
     if args.has("system") || args.value("system") != nil {
         guard let name = args.value("system"), args.positionals.isEmpty else { fail(usage) }
         image = try SystemWallpapers.file(for: name)
@@ -418,6 +420,9 @@ func cmdApply() throws {
     }
     guard FileManager.default.fileExists(atPath: image.path) else {
         fail("no such file: \(image.path)", code: .noSuchFile)
+    }
+    if SystemWallpapers.isDescriptor(image) {
+        image = try SystemWallpapers.file(forDescriptor: image)
     }
     if ImageLoader.isVideo(image) {
         throw WallpaperError.unsupported(
@@ -1830,6 +1835,7 @@ func usage() {
           Does not touch your desktop.
 
       wallspan apply <image> [--dry-run]
+          A <name>.madesktop path is the macOS wallpaper of that name, as with --system.
           Render per-display crops and set them as wallpaper. --dry-run writes the
           PNGs and prints their paths without changing anything. A macOS dynamic
           wallpaper (a multi-frame HEIC with Apple's time-of-day, solar or

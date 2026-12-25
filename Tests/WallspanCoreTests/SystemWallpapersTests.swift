@@ -198,6 +198,68 @@ final class SystemWallpapersTests: XCTestCase {
         XCTAssertEqual(SystemWallpapers.videoName("Plain"), "Plain")
     }
 
+    // MARK: - descriptors
+
+    private func descriptorFile(_ url: URL) throws -> URL {
+        try SystemWallpapers.file(forDescriptor: url, desktopPictures: pictures, assetRoot: assets)
+    }
+
+    func testDescriptorInPicturesDirResolvesToTheAsset() throws {
+        try madesktop("Big Sur Graphic", dynamic: true)
+        let target = try asset("abc", specifier: "Big Sur Graphic", fileName: "BigSurGraphic.heic")
+        let url = pictures.appendingPathComponent("Big Sur Graphic.madesktop")
+        XCTAssertEqual(try descriptorFile(url).path, target.path)
+    }
+
+    func testDescriptorCopiedElsewhereResolvesByStem() throws {
+        try madesktop("Big Sur Graphic", dynamic: true)
+        let target = try asset("abc", specifier: "Big Sur Graphic", fileName: "BigSurGraphic.heic")
+        try file("Big Sur Graphic.madesktop", under: root, contents: "not a plist")
+        XCTAssertEqual(
+            try descriptorFile(root.appendingPathComponent("Big Sur Graphic.madesktop")).path,
+            target.path)
+    }
+
+    func testDescriptorContentsAreNeverRead() throws {
+        try madesktop("Big Sur Graphic", dynamic: true)
+        let target = try asset("abc", specifier: "Big Sur Graphic", fileName: "BigSurGraphic.heic")
+        let url = pictures.appendingPathComponent("Big Sur Graphic.madesktop")
+        try Data("garbage \u{0}\u{1}".utf8).write(to: url)
+        XCTAssertEqual(try descriptorFile(url).path, target.path)
+    }
+
+    func testNotDownloadedDescriptorPointsToSystemAndSystemSettings() throws {
+        try madesktop("Big Sur Graphic", dynamic: true)
+        let url = pictures.appendingPathComponent("Big Sur Graphic.madesktop")
+        XCTAssertThrowsError(try descriptorFile(url)) {
+            guard let e = $0 as? DescriptorError, case .notDownloaded = e.underlying else {
+                return XCTFail("\($0)")
+            }
+            let text = e.description
+            XCTAssertTrue(text.contains("Big Sur Graphic"))
+            XCTAssertTrue(text.contains("--system"))
+            XCTAssertTrue(text.contains("System Settings"))
+        }
+    }
+
+    func testUnknownDescriptorStemIsNotFound() throws {
+        let url = root.appendingPathComponent("Wallspan Missing.madesktop")
+        XCTAssertThrowsError(try descriptorFile(url)) {
+            guard let e = $0 as? DescriptorError, case .notFound = e.underlying else {
+                return XCTFail("\($0)")
+            }
+            XCTAssertTrue(e.description.contains("Wallspan Missing"))
+            XCTAssertTrue(e.description.contains("--system"))
+        }
+    }
+
+    func testIsDescriptorMatchesTheExtensionCaseInsensitively() {
+        XCTAssertTrue(SystemWallpapers.isDescriptor(URL(fileURLWithPath: "/x/A.MADESKTOP")))
+        XCTAssertTrue(SystemWallpapers.isDescriptor(URL(fileURLWithPath: "/x/A.madesktop")))
+        XCTAssertFalse(SystemWallpapers.isDescriptor(URL(fileURLWithPath: "/x/A.heic")))
+        XCTAssertFalse(SystemWallpapers.isDescriptor(URL(fileURLWithPath: "/x/A.png")))
+    }
+
     // MARK: - JSON report
 
     private func reportObject(_ w: SystemWallpaper) throws -> [String: Any] {

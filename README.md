@@ -129,6 +129,9 @@ display, and the metadata is copied across, so macOS keeps switching frames by i
 `cycle` renders in the background, so it keeps following Spaces and config or display
 changes meanwhile, and drops a render that a newer change replaces.
 
+`wallspan apply "<name>.madesktop"` is the same as `apply --system "<name>"`: the descriptor
+is only a name, so it never needs decoding as an image.
+
 Anything else takes the usual PNG path, including a single-frame HEIC and a multi-frame one
 without that metadata. `preview` shows frame 0 only. Sources over 32 frames are refused.
 

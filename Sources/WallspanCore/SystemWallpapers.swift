@@ -16,6 +16,27 @@ public struct SystemWallpaper {
     public var isLocal: Bool { path != nil }
 }
 
+/// A `.madesktop` path that does not lead to an image, explained in terms of `--system`.
+public struct DescriptorError: Error, CustomStringConvertible {
+    public let file: String
+    public let name: String
+    public let underlying: WallpaperError
+
+    public var description: String {
+        let intro = "\(file) is a macOS wallpaper descriptor, not an image."
+        switch underlying {
+        case .notDownloaded:
+            return "\(intro) \"\(name)\" is not downloaded yet: pick it once in System Settings "
+                + "> Wallpaper, then run wallspan apply --system \"\(name)\"."
+        case .notFound:
+            return "\(intro) No macOS wallpaper named \"\(name)\" is on this Mac; use "
+                + "wallspan apply --system with a name from wallspan system list."
+        default:
+            return "\(intro) \(underlying)"
+        }
+    }
+}
+
 /// Offline lookup of macOS's built-in wallpapers. Reads local files only: a wallpaper macOS
 /// has not downloaded is reported as such, never fetched.
 public enum SystemWallpapers {
@@ -112,6 +133,24 @@ public enum SystemWallpapers {
         }
         guard let path = wallpaper.path else { throw WallpaperError.notDownloaded(name: wallpaper.name) }
         return path
+    }
+
+    /// True for a `.madesktop` path, the descriptor macOS keeps next to each system wallpaper.
+    public static func isDescriptor(_ url: URL) -> Bool {
+        url.pathExtension.lowercased() == "madesktop"
+    }
+
+    /// The file `apply <path>.madesktop` should render: the wallpaper named by the file stem,
+    /// found exactly as `apply --system` finds it. The descriptor itself is never read.
+    public static func file(
+        forDescriptor url: URL, desktopPictures: URL = desktopPictures, assetRoot: URL = assetRoot
+    ) throws -> URL {
+        let name = url.deletingPathExtension().lastPathComponent
+        do {
+            return try file(for: name, desktopPictures: desktopPictures, assetRoot: assetRoot)
+        } catch let error as WallpaperError {
+            throw DescriptorError(file: url.lastPathComponent, name: name, underlying: error)
+        }
     }
 
     /// `Sonoma Graphic Dark Landscape` -> `Sonoma Graphic`.
