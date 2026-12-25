@@ -167,6 +167,37 @@ enum Contract {
         }
     }
 
+    /// One entry of `system list`. `kind` and `source` stay strings so a value from a newer
+    /// CLI degrades to "not offered" rather than failing the whole list.
+    struct SystemWallpaper: Decodable, Equatable {
+        var name: String
+        var kind: String
+        var local: Bool
+        var path: String?
+        var source: String?
+        var downloadPath: String?
+
+        init(name: String, kind: String, local: Bool, path: String? = nil,
+             source: String? = nil, downloadPath: String? = nil) {
+            self.name = name
+            self.kind = kind
+            self.local = local
+            self.path = path
+            self.source = source
+            self.downloadPath = downloadPath
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: AnyKey.self)
+            name = c.or("name", "")
+            kind = c.or("kind", "")
+            local = c.or("local", false)
+            path = c.opt("path")
+            source = c.opt("source")
+            downloadPath = c.opt("downloadPath")
+        }
+    }
+
     struct Display: Decodable, Identifiable, Equatable {
         var uuid: String
         var name: String

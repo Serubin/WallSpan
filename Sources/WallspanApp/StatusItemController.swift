@@ -45,6 +45,21 @@ final class StatusItemController: NSObject, NSMenuDelegate {
     /// Menu open stats the runner, and must not queue a second resolve behind the first.
     private var resolveInFlight = false
 
+    /// One picker item and submenu for the life of the app, repopulated only when what they
+    /// show changes, so the 2 s poll never replaces a submenu someone is reading.
+    private let pickerMenu = NSMenu()
+    private lazy var pickerItem: NSMenuItem = {
+        let item = NSMenuItem(title: "Built-in Wallpapers", action: nil, keyEquivalent: "")
+        item.submenu = pickerMenu
+        item.toolTip = "Spans a macOS wallpaper across your displays."
+        return item
+    }()
+    private var rebuildGate = SystemPicker.RebuildGate()
+    private var renderedPicker: SystemPicker.Content?
+    private var systemList: [Contract.SystemWallpaper]?
+    private var systemListFailure: String?
+    private var applyingSystem: String?
+
     /// Read once: every rebuild consults it, and rebuilds touch no files.
     private let bundled = BinaryResolver.bundledBinary
     /// The `wallspan` a terminal would run. Not the one `resolution` runs, which changes
@@ -73,6 +88,8 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         // Otherwise AppKit re-enables every item whose target answers its action, after
         // `rebuild()` has run, and each `isEnabled = false` below is silently undone.
         menu.autoenablesItems = false
+        pickerMenu.delegate = self
+        pickerMenu.autoenablesItems = false
         statusItem.menu = menu
         updateButton()
 
@@ -108,6 +125,9 @@ final class StatusItemController: NSObject, NSMenuDelegate {
                 self?.didResolve = true
                 self?.resolveInFlight = false
                 self?.resolution = resolved
+                self?.systemList = nil
+                self?.systemListFailure = nil
+                self?.fetchSystemWallpapers()
                 // Before refresh(), which returns early when nothing resolved.
                 self?.updateButton()
                 self?.updateAbout()
@@ -196,6 +216,7 @@ final class StatusItemController: NSObject, NSMenuDelegate {
                 self?.updateAbout()
                 self?.repairAgentIfBroken()
                 if self?.menuIsOpen == true { self?.rebuild() }
+                self?.refreshPicker()
                 self?.reresolveIfIncompatible(incompatible, runner: runner)
             }
         }
@@ -282,6 +303,11 @@ final class StatusItemController: NSObject, NSMenuDelegate {
     // MARK: - menu
 
     func menuWillOpen(_ menu: NSMenu) {
+        if menu === pickerMenu {
+            rebuildGate.pickerDidOpen()
+            return
+        }
+        rebuildGate = SystemPicker.RebuildGate()
         menuIsOpen = true
         // Only a runner that has gone is replaced here. One merely outranked waits for Look
         // Again, so what the app runs never changes behind someone's back.
@@ -292,11 +318,17 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         detectInstalled(force: false)
         rebuild()
         refresh()
+        fetchSystemWallpapers()
         scheduleRefresh(every: 2)
     }
 
     func menuDidClose(_ menu: NSMenu) {
+        if menu === pickerMenu {
+            if rebuildGate.pickerDidClose(), menuIsOpen { rebuild() }
+            return
+        }
         menuIsOpen = false
+        rebuildGate.menuDidClose()
         scheduleRefresh(every: 15)
     }
 
@@ -313,6 +345,8 @@ final class StatusItemController: NSObject, NSMenuDelegate {
     }
 
     private func rebuild() {
+        // Removing the picker item would close its open submenu.
+        guard rebuildGate.request() else { return }
         menu.removeAllItems()
 
         guard resolution != nil else {
@@ -622,6 +656,11 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         }
         intervalItem.submenu = submenu
         menu.addItem(intervalItem)
+
+        if let resolution, SystemPicker.isAvailable(version: resolution.version) {
+            refreshPicker()
+            menu.addItem(pickerItem)
+        }
     }
 
     private func folderTitle() -> String {
@@ -632,6 +671,133 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         case 0: return "Folder: \(name) — empty"
         case let count?: return "Folder: \(name) (\(count))"
         }
+    }
+
+    // MARK: - built-in wallpapers
+
+    private func fetchSystemWallpapers() {
+        guard let resolution, SystemPicker.isAvailable(version: resolution.version) else { return }
+        let runner = resolution.runner
+        queue.async { [weak self] in
+            var list: [Contract.SystemWallpaper]?
+            var failure: String?
+            do { list = try runner.systemWallpapers() } catch { failure = error.localizedDescription }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, runner.binary == self.resolution?.url else { return }
+                if let list {
+                    systemList = list
+                    systemListFailure = nil
+                } else {
+                    systemListFailure = failure
+                }
+                refreshPicker()
+            }
+        }
+    }
+
+    /// Cheap to call often: it does nothing unless what the submenu shows has changed.
+    private func refreshPicker() {
+        let content = SystemPicker.content(
+            list: systemList, failure: systemListFailure, applying: applyingSystem,
+            terminalCycle: status?.running == true && agent?.loaded != true)
+        guard content != renderedPicker else { return }
+        renderedPicker = content
+
+        pickerMenu.removeAllItems()
+        if let applying = content.applying {
+            pickerMenu.addItem(disabled("Applying \(applying)…"))
+            pickerMenu.addItem(.separator())
+        }
+        if let notice = content.notice { pickerMenu.addItem(disabled(notice)) }
+        for (title, entries) in [("Dynamic", content.dynamic), ("Still", content.still)]
+        where !entries.isEmpty {
+            if pickerMenu.items.last?.isSeparatorItem == false, !pickerMenu.items.isEmpty {
+                pickerMenu.addItem(.separator())
+            }
+            pickerMenu.addItem(NSMenuItem.sectionHeader(title: title))
+            for entry in entries {
+                let row = NSMenuItem(
+                    title: entry.name,
+                    action: entry.isEnabled ? #selector(pickSystemWallpaper(_:)) : nil,
+                    keyEquivalent: "")
+                row.target = self
+                row.representedObject = entry.name
+                row.isEnabled = entry.isEnabled
+                row.toolTip = entry.toolTip
+                pickerMenu.addItem(row)
+            }
+        }
+        if content.showsSettingsHint {
+            pickerMenu.addItem(.separator())
+            pickerMenu.addItem(disabled(SystemPicker.settingsHint))
+            pickerMenu.addItem(item("Open Wallpaper Settings…", #selector(openWallpaperSettings)))
+        }
+    }
+
+    @objc private func openWallpaperSettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.Wallpaper-Settings.extension") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    @objc private func pickSystemWallpaper(_ sender: NSMenuItem) {
+        guard let name = sender.representedObject as? String, applyingSystem == nil,
+              let runner = resolution?.runner else { return }
+
+        let plan = SystemPicker.cyclingPlan(
+            running: status?.running == true, agentLoaded: agent?.loaded == true)
+        switch plan {
+        case .blockedByTerminal:
+            return
+        case .confirmTurnOff:
+            NSApp.activate(ignoringOtherApps: true)
+            let alert = NSAlert()
+            alert.messageText = "Turn off cycling to use \(name)?"
+            alert.informativeText = "Picking a built-in wallpaper turns off cycling. Your folder "
+                + "and interval are kept; Enable Cycling turns it back on."
+            alert.addButton(withTitle: "Turn Off and Apply")
+            alert.addButton(withTitle: "Cancel")
+            guard alert.runModal() == .alertFirstButtonReturn else { return }
+        case .applyNow:
+            break
+        }
+
+        applyingSystem = name
+        refreshPicker()
+        let turnOff = plan == .confirmTurnOff
+        queue.async { [weak self] in
+            let failure = Self.applySystem(name, with: runner, turningOffCycling: turnOff)
+            DispatchQueue.main.async {
+                self?.applyingSystem = nil
+                self?.refreshPicker()
+                if let failure { self?.report(failure.message, while: failure.what) }
+                self?.refresh()
+            }
+        }
+    }
+
+    /// Blocking; runs on `queue`. Nil on success.
+    private static func applySystem(
+        _ name: String, with runner: CLIRunner, turningOffCycling: Bool
+    ) -> (what: String, message: String)? {
+        if turningOffCycling {
+            do { try runner.run(["agent", "uninstall"]) } catch {
+                return ("stop background cycling", error.localizedDescription)
+            }
+            let stopped = SystemPicker.waitUntilStopped(timeout: 5, interval: 0.25) {
+                try? runner.status().running
+            }
+            guard stopped else {
+                return ("apply \(name)",
+                        "Background cycling was turned off, but the wallpaper was not applied "
+                        + "because another wallspan cycle is still running. Enable Cycling "
+                        + "turns background cycling back on.")
+            }
+        }
+        do { try runner.applySystem(name) } catch {
+            return ("apply \(name)", error.localizedDescription)
+        }
+        return nil
     }
 
     // MARK: - actions
