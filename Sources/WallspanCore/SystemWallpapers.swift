@@ -45,7 +45,8 @@ public struct DescriptorError: Error, CustomStringConvertible {
         let intro = "\(file) is a macOS wallpaper descriptor, not an image."
         switch underlying {
         case .notDownloaded:
-            return "\(intro) \"\(name)\" is not downloaded yet: pick it once in System Settings "
+            return "\(intro) \"\(name)\" is not downloaded yet: download it from Built-in "
+                + "Wallpapers in the Wallspan menu bar app, or pick it once in System Settings "
                 + "> Wallpaper, then run wallspan apply --system \"\(name)\"."
         case .notFound:
             return "\(intro) No macOS wallpaper named \"\(name)\" is on this Mac; use "

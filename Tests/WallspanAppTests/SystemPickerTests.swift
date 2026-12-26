@@ -178,6 +178,110 @@ final class SystemPickerTests: XCTestCase {
         XCTAssertNotEqual(content(list), content(list, terminalCycle: true))
     }
 
+    // MARK: - downloads
+
+    private func offer(_ name: String, size: Int = 12_000_000) -> SystemDownload.Offer {
+        SystemDownload.Offer(
+            assetID: name, url: URL(string: "https://updates.cdn-apple.com/\(name).zip")!,
+            size: size, sha1: Data(repeating: 1, count: 20),
+            destination: URL(fileURLWithPath: "/Users/x/Library/Application Support/wallspan/\(name).heic"))
+    }
+
+    private func downloadable(
+        offers: [String: SystemDownload.Offer], downloading: SystemPicker.ActiveDownload? = nil,
+        failures: [String: String] = [:], applying: String? = nil, terminalCycle: Bool = false
+    ) -> SystemPicker.Content {
+        SystemPicker.content(
+            list: [wallpaper("Sonoma"), wallpaper("Big Sur", local: false),
+                   wallpaper("The Lake", local: false)],
+            failure: nil, applying: applying, terminalCycle: terminalCycle, offers: offers,
+            downloading: downloading, downloadFailures: failures)
+    }
+
+    func testAnOfferedEntryIsEnabledWithASizeInItsTooltip() {
+        let shown = downloadable(offers: ["Big Sur": offer("Big Sur")])
+        let entry = shown.dynamic[1]
+        XCTAssertTrue(entry.isEnabled)
+        XCTAssertTrue(entry.isDownloadable)
+        XCTAssertEqual(entry.download, .offered(bytes: 12_000_000))
+        XCTAssertTrue(entry.toolTip?.contains("12 MB") == true)
+        XCTAssertTrue(entry.toolTip?.contains("Apple") == true)
+        XCTAssertFalse(shown.dynamic[2].isEnabled)
+        XCTAssertEqual(shown.dynamic[2].toolTip, SystemPicker.notDownloadedHint)
+    }
+
+    func testWithNoCatalogueEntriesStayNotDownloadedWithTheSettingsHint() {
+        let shown = downloadable(offers: [:])
+        XCTAssertEqual(shown.dynamic.map(\.isEnabled), [true, false, false])
+        XCTAssertEqual(shown.dynamic[1].availability, .notDownloaded)
+        XCTAssertEqual(shown.dynamic[1].toolTip, SystemPicker.notDownloadedHint)
+        XCTAssertTrue(shown.showsSettingsHint)
+    }
+
+    func testTheSettingsHintGoesWhenEveryNotDownloadedEntryIsOffered() {
+        let shown = downloadable(offers: ["Big Sur": offer("Big Sur"), "The Lake": offer("The Lake")])
+        XCTAssertFalse(shown.showsSettingsHint)
+    }
+
+    func testWhileDownloadingItsEntryIsDisabledAndOtherOffersAreBlocked() {
+        let shown = downloadable(
+            offers: ["Big Sur": offer("Big Sur"), "The Lake": offer("The Lake")],
+            downloading: .init(name: "Big Sur"))
+        XCTAssertEqual(shown.downloading, .init(name: "Big Sur"))
+        XCTAssertFalse(shown.dynamic[1].isEnabled)
+        XCTAssertEqual(shown.dynamic[1].download, .inProgress)
+        XCTAssertFalse(shown.dynamic[2].isEnabled)
+        XCTAssertEqual(shown.dynamic[2].toolTip, SystemPicker.otherDownloadHint)
+        XCTAssertTrue(shown.dynamic[0].isEnabled)
+    }
+
+    func testAnOfferStaysUsableWhileApplyingOrWithATerminalCycle() {
+        let offers = ["Big Sur": offer("Big Sur")]
+        XCTAssertTrue(downloadable(offers: offers, applying: "Sonoma").dynamic[1].isEnabled)
+        XCTAssertTrue(downloadable(offers: offers, terminalCycle: true).dynamic[1].isEnabled)
+    }
+
+    func testAFailedDownloadShowsItsReasonAndCanBeRetried() {
+        let shown = downloadable(
+            offers: ["Big Sur": offer("Big Sur")], failures: ["Big Sur": "disk full"])
+        XCTAssertEqual(shown.dynamic[1].download, .failed("disk full"))
+        XCTAssertEqual(shown.dynamic[1].toolTip, "Download failed: disk full")
+        XCTAssertTrue(shown.dynamic[1].isDownloadable)
+    }
+
+    func testAFailureForAnEntryWithNoOfferIsNotShown() {
+        let shown = downloadable(offers: [:], failures: ["Big Sur": "x"])
+        XCTAssertEqual(shown.dynamic[1].download, .none)
+    }
+
+    func testProgressTitlesTickInPlaceWithoutChangingTheContent() {
+        let active = SystemPicker.ActiveDownload(name: "Big Sur")
+        XCTAssertEqual(SystemPicker.progressTitle(active, fraction: 0.426), "Downloading Big Sur… 42%")
+        XCTAssertEqual(SystemPicker.menuTitle(active, fraction: 0.5), "Built-in Wallpapers — Downloading 50%")
+        let verifying = SystemPicker.ActiveDownload(name: "Big Sur", verifying: true)
+        XCTAssertEqual(SystemPicker.progressTitle(verifying, fraction: 1), "Verifying Big Sur…")
+        XCTAssertEqual(SystemPicker.menuTitle(nil, fraction: 0), "Built-in Wallpapers")
+        let offers = ["Big Sur": offer("Big Sur")]
+        XCTAssertEqual(downloadable(offers: offers, downloading: active),
+                       downloadable(offers: offers, downloading: active))
+        XCTAssertNotEqual(downloadable(offers: offers, downloading: active),
+                          downloadable(offers: offers, downloading: verifying))
+    }
+
+    func testOffersAreOnlyForTheWinningNotDownloadedCopy() {
+        let list = [
+            wallpaper("Big Sur", local: false), wallpaper("Sonoma"),
+            wallpaper("Dune", path: "/a/Dune.heic"), wallpaper("Dune", path: "/b/Dune.heic"),
+        ]
+        var asked: [String] = []
+        let found = SystemPicker.offers(from: list) { wallpaper in
+            asked.append(wallpaper.name)
+            return self.offer(wallpaper.name)
+        }
+        XCTAssertEqual(Array(found.keys), ["Big Sur"])
+        XCTAssertEqual(asked, ["Big Sur"])
+    }
+
     // MARK: - availability
 
     func testIsAvailableNeedsTheSystemCommand() throws {

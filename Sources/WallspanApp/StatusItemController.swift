@@ -59,6 +59,17 @@ final class StatusItemController: NSObject, NSMenuDelegate {
     private var systemList: [Contract.SystemWallpaper]?
     private var systemListFailure: String?
     private var applyingSystem: String?
+    private let downloader = SystemDownloader()
+    private var catalogue: [String: SystemDownload.Asset] = [:]
+    private var systemOffers: [String: SystemDownload.Offer] = [:]
+    private var activeDownload: SystemPicker.ActiveDownload?
+    private var downloadFraction = 0.0
+    private var transfer: SystemDownloader.Transfer?
+    private var downloadFailures: [String: String] = [:]
+    private var progressItem: NSMenuItem?
+    private var didSweepDownloads = false
+    /// Not `queue`: the catalogue read and the sweep must not wait behind CLI calls.
+    private let downloadQueue = DispatchQueue(label: "net.serubin.wallspan.catalogue", qos: .utility)
 
     /// Read once: every rebuild consults it, and rebuilds touch no files.
     private let bundled = BinaryResolver.bundledBinary
@@ -498,6 +509,7 @@ final class StatusItemController: NSObject, NSMenuDelegate {
 
     func prepareForTermination() {
         calibration.prepareForTermination()
+        transfer?.cancelAndWait(timeout: 2)
     }
 
     /// Offered only when nothing answers to `wallspan` by name: a second link over Homebrew's
@@ -687,6 +699,8 @@ final class StatusItemController: NSObject, NSMenuDelegate {
                 if let list {
                     systemList = list
                     systemListFailure = nil
+                    downloadFailures = [:]
+                    loadCatalogue(for: list)
                 } else {
                     systemListFailure = failure
                 }
@@ -695,19 +709,54 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         }
     }
 
+    /// Reads Apple's catalogue off the main thread, then works out which entries can be
+    /// downloaded. A download in flight keeps the offer it started with.
+    private func loadCatalogue(for list: [Contract.SystemWallpaper]) {
+        let sweeping = !didSweepDownloads && activeDownload == nil
+        didSweepDownloads = didSweepDownloads || sweeping
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        downloadQueue.async { [weak self] in
+            let catalogue = SystemDownload.readCatalogue()
+            if sweeping {
+                let folders = Set(list.compactMap { $0.downloadPath }.compactMap {
+                    SystemDownload.destination(from: $0, home: home)?.deletingLastPathComponent()
+                })
+                folders.forEach(SystemDownload.sweep(folder:))
+            }
+            DispatchQueue.main.async {
+                guard let self, self.systemList == list else { return }
+                self.catalogue = catalogue
+                self.systemOffers = SystemPicker.offers(from: list) {
+                    SystemDownload.offer(for: $0, catalogue: catalogue, home: home)
+                }
+                self.refreshPicker()
+            }
+        }
+    }
+
     /// Cheap to call often: it does nothing unless what the submenu shows has changed.
     private func refreshPicker() {
         let content = SystemPicker.content(
             list: systemList, failure: systemListFailure, applying: applyingSystem,
-            terminalCycle: status?.running == true && agent?.loaded != true)
+            terminalCycle: status?.running == true && agent?.loaded != true,
+            offers: systemOffers, downloading: activeDownload, downloadFailures: downloadFailures)
         guard content != renderedPicker else { return }
         renderedPicker = content
 
         pickerMenu.removeAllItems()
+        progressItem = nil
         if let applying = content.applying {
             pickerMenu.addItem(disabled("Applying \(applying)…"))
             pickerMenu.addItem(.separator())
         }
+        if let downloading = content.downloading {
+            let line = disabled(SystemPicker.progressTitle(downloading, fraction: downloadFraction))
+            progressItem = line
+            pickerMenu.addItem(line)
+            pickerMenu.addItem(item("Cancel Download", #selector(cancelDownload)))
+            pickerMenu.addItem(.separator())
+        }
+        pickerItem.title = SystemPicker.menuTitle(content.downloading, fraction: downloadFraction)
         if let notice = content.notice { pickerMenu.addItem(disabled(notice)) }
         for (title, entries) in [("Dynamic", content.dynamic), ("Still", content.still)]
         where !entries.isEmpty {
@@ -716,10 +765,10 @@ final class StatusItemController: NSObject, NSMenuDelegate {
             }
             pickerMenu.addItem(NSMenuItem.sectionHeader(title: title))
             for entry in entries {
+                let action = entry.isDownloadable
+                    ? #selector(downloadSystemWallpaper(_:)) : #selector(pickSystemWallpaper(_:))
                 let row = NSMenuItem(
-                    title: entry.name,
-                    action: entry.isEnabled ? #selector(pickSystemWallpaper(_:)) : nil,
-                    keyEquivalent: "")
+                    title: entry.name, action: entry.isEnabled ? action : nil, keyEquivalent: "")
                 row.target = self
                 row.representedObject = entry.name
                 row.isEnabled = entry.isEnabled
@@ -738,6 +787,66 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         if let url = URL(string: "x-apple.systempreferences:com.apple.Wallpaper-Settings.extension") {
             NSWorkspace.shared.open(url)
         }
+    }
+
+    // MARK: - downloading
+
+    @objc private func downloadSystemWallpaper(_ sender: NSMenuItem) {
+        guard let name = sender.representedObject as? String, activeDownload == nil,
+              let offer = systemOffers[name] else { return }
+
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.messageText = "Download \(name)?"
+        alert.informativeText = "About \(SystemPicker.megabytes(offer.size)) MB from Apple "
+            + "(\(SystemDownload.host)). It is saved to \(offer.folder.path)."
+        alert.addButton(withTitle: "Download")
+        alert.addButton(withTitle: "Cancel")
+        guard alert.runModal() == .alertFirstButtonReturn, activeDownload == nil else { return }
+
+        downloadFailures[name] = nil
+        activeDownload = SystemPicker.ActiveDownload(name: name)
+        downloadFraction = 0
+        refreshPicker()
+        transfer = downloader.start(offer, onEvent: { [weak self] event in
+            DispatchQueue.main.async { self?.downloadDidProgress(event) }
+        }, completion: { [weak self] result in
+            DispatchQueue.main.async { self?.downloadDidFinish(name: name, result: result) }
+        })
+    }
+
+    @objc private func cancelDownload() { transfer?.cancel() }
+
+    private func downloadDidProgress(_ event: SystemDownloader.Event) {
+        guard var download = activeDownload else { return }
+        switch event {
+        case .progress(let fraction):
+            downloadFraction = fraction
+        case .verifying:
+            download.verifying = true
+            activeDownload = download
+            refreshPicker()
+        }
+        // Edited in place: the rebuild gate holds main-menu rebuilds while the submenu is open.
+        progressItem?.title = SystemPicker.progressTitle(download, fraction: downloadFraction)
+        pickerItem.title = SystemPicker.menuTitle(download, fraction: downloadFraction)
+    }
+
+    private func downloadDidFinish(name: String, result: Result<Void, SystemDownload.Failure>) {
+        activeDownload = nil
+        transfer = nil
+        switch result {
+        case .success:
+            // Not offered again while the list still says it is missing.
+            systemOffers[name] = nil
+            fetchSystemWallpapers()
+        case .failure(let failure) where failure.isCancel:
+            break
+        case .failure(let failure):
+            downloadFailures[name] = failure.message
+            report(failure.message, while: "download \(name)")
+        }
+        refreshPicker()
     }
 
     @objc private func pickSystemWallpaper(_ sender: NSMenuItem) {
