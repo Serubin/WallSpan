@@ -45,7 +45,7 @@ public enum OutputKind {
     var fileExtension: String { self == .png ? "png" : "heic" }
 
     /// Only dynamic output is salted, so static render keys stay as they were.
-    var keySalt: String { self == .png ? "" : "|dynamic-heic-v1" }
+    var keySalt: String { self == .png ? "" : "|dynamic-heic-v2" }
 
     /// What `source` renders to. A file that cannot be inspected is treated as a still,
     /// and fails in the render with the real error.
@@ -107,6 +107,42 @@ public enum WallpaperApplier {
                     } else {
                         CGImageDestinationAddImage(dest, image, nil)
                     }
+                }
+            }
+            guard CGImageDestinationFinalize(dest) else { throw ApplyError.heicEncodeFailed(url) }
+        }
+    }
+
+    /// Like `writeHEIC`, but only frame 0 stays decoded until Finalize; later frames are
+    /// encoded to single-frame HEICs in memory and copied through compressed.
+    public static func writeHEICCompressed(
+        frameCount: Int, metadata: CGImageMetadata?, to url: URL,
+        frame: (Int) throws -> CGImage
+    ) throws {
+        try writeAtomically(to: url) { tmp in
+            guard let dest = CGImageDestinationCreateWithURL(
+                tmp as CFURL, UTType.heic.identifier as CFString, frameCount, nil
+            ) else { throw ApplyError.heicEncodeFailed(url) }
+            for i in 0..<frameCount {
+                try autoreleasepool {
+                    let image = try frame(i)
+                    if i == 0 {
+                        if let metadata {
+                            CGImageDestinationAddImageAndMetadata(dest, image, metadata, nil)
+                        } else {
+                            CGImageDestinationAddImage(dest, image, nil)
+                        }
+                        return
+                    }
+                    guard let data = CFDataCreateMutable(nil, 0),
+                          let one = CGImageDestinationCreateWithData(
+                              data, UTType.heic.identifier as CFString, 1, nil)
+                    else { throw ApplyError.heicEncodeFailed(url) }
+                    CGImageDestinationAddImage(one, image, nil)
+                    guard CGImageDestinationFinalize(one),
+                          let src = CGImageSourceCreateWithData(data, nil)
+                    else { throw ApplyError.heicEncodeFailed(url) }
+                    CGImageDestinationAddImageFromSource(dest, src, 0, nil)
                 }
             }
             guard CGImageDestinationFinalize(dest) else { throw ApplyError.heicEncodeFailed(url) }

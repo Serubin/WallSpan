@@ -134,6 +134,7 @@ func errorCode(for error: Error) -> JSONOutput.ErrorCode {
         case .notDownloaded: return .systemWallpaperNotDownloaded
         case .notFound: return .systemWallpaperNotFound
         case .ambiguous: return .badArgument
+        case .renderFailed: return .renderFailed
         }
     default:
         return .internalError
@@ -276,11 +277,17 @@ func applyOnce(
     var loaded: SourceImage?
     let dynamic = try DynamicWallpaper.detect(image)
     let rendered: [ApplyResult]
+    var renderPeak = 0, renderEstimate = 0
     if let dynamic {
         let target = decodeTarget(layout)
+        // Before the cache is consulted, so a refused source is refused whether or not a
+        // render of it exists.
+        renderEstimate = try DynamicWallpaper.checkMemory(
+            source: image, info: dynamic, layout: layout, decodeTarget: target)
         rendered = try WallpaperApplier.materializeDynamic(source: image, layout: layout) { entry, url in
-            try DynamicWallpaper.render(
+            let report = try DynamicWallpaper.renderInChild(
                 source: image, info: dynamic, layout: layout, entry: entry, covering: target, to: url)
+            renderPeak = max(renderPeak, report.peakRSS ?? 0)
         }
     } else {
         rendered = try WallpaperApplier.materialize(source: image, layout: layout) {
@@ -304,7 +311,12 @@ func applyOnce(
     if !quiet {
         if let loaded { print("  \(describe(loaded))") }
         if let dynamic {
-            print("  dynamic HEIC: \(dynamic.frameCount) frames (\(dynamic.tagNames.joined(separator: ", ")))")
+            let memory = rendered.allSatisfy(\.cached)
+                ? "render memory: cached"
+                : "render memory peak \(renderPeak >> 20) MiB, estimate \(renderEstimate >> 20) MiB "
+                    + "(limit \(DynamicWallpaper.memoryLimit >> 20) MiB per render process)"
+            print("  dynamic HEIC: \(dynamic.frameCount) frames "
+                  + "(\(dynamic.tagNames.joined(separator: ", "))); \(memory)")
         }
         for r in results {
             print("  \(r.display.name): \(r.display.pixelWidth)x\(r.display.pixelHeight)"
@@ -415,6 +427,10 @@ func cmdPreview() throws {
     // Metadata only; rejects an over-limit file before anything is decoded or written.
     let dynamic = try DynamicWallpaper.detect(image)
     let layout = try PhysicalLayoutStore.current()
+    if let dynamic {
+        try DynamicWallpaper.checkMemory(
+            source: image, info: dynamic, layout: layout, decodeTarget: decodeTarget(layout))
+    }
     let source = try ImageLoader.load(image, covering: decodeTarget(layout))
     guard let preview = SpanRenderer.renderPreview(source: source.image, layout: layout) else {
         fail("preview render failed")
@@ -1776,8 +1792,22 @@ if jsonMode, !jsonCapable.contains(args.subcommand) {
          + "  (supported: \(jsonCapable.sorted().joined(separator: ", ")))")
 }
 
+/// Child of `DynamicWallpaper.renderInChild`: one job on stdin, one JSON line on stdout.
+func cmdRenderDynamic() -> Never {
+    do {
+        let report = try DynamicWallpaper.runRenderJob(FileHandle.standardInput.readDataToEndOfFile())
+        emitRaw(report.line)
+        exit(0)
+    } catch {
+        emitRaw(DynamicRenderReport(
+            error: .init(code: errorCode(for: error), message: "\(error)")).line)
+        exit(1)
+    }
+}
+
 do {
     switch args.subcommand {
+    case "_render-dynamic": cmdRenderDynamic()
     case "info":        try cmdInfo()
     case "apply":       try cmdApply()
     case "preview":     try cmdPreview()

@@ -201,7 +201,7 @@ Codes are stable; `message` is not — never parse it.
 | `agent_not_running` | the LaunchAgent is not loaded |
 | `already_running` | another `cycle` holds the lock |
 | `render_failed` | decode or render failed |
-| `unsupported_wallpaper` | a video wallpaper, or a dynamic one over the 32-frame limit |
+| `unsupported_wallpaper` | a video wallpaper, or a dynamic one over the 32-frame limit or the 2 GiB render-memory limit |
 | `system_wallpaper_not_downloaded` | a macOS wallpaper that is not on disk yet; the user picks it once in System Settings > Wallpaper |
 | `system_wallpaper_not_found` | no macOS wallpaper has that name |
 | `internal_error` | anything else — show `message`, do not branch on it |
