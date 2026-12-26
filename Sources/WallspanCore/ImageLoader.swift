@@ -38,14 +38,27 @@ public enum ImageLoader {
         return decodable.contains { type.conforms(to: UTType($0) ?? .data) }
     }
 
+    /// A movie file: macOS ships some wallpapers as video, which this tool cannot span.
+    public static func isVideo(_ url: URL) -> Bool {
+        guard let type = UTType(filenameExtension: url.pathExtension.lowercased()) else { return false }
+        return type.conforms(to: .movie)
+    }
+
     /// Loads `url` at the smallest resolution that still fully covers `target`. Dimensions
     /// come from metadata (no decode) so ImageIO downsamples *during* decode: a 191 MP
     /// source is ~765 MB as RGBA8, ~95% of it discarded by the crop.
-    public static func load(_ url: URL, covering target: CGSize) throws -> SourceImage {
+    public static func load(_ url: URL, covering target: CGSize, index: Int = 0) throws -> SourceImage {
         guard let src = CGImageSourceCreateWithURL(url as CFURL, nil) else {
             throw ImageLoadError.cannotOpen(url)
         }
-        guard let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any],
+        return try load(src, url: url, covering: target, index: index)
+    }
+
+    /// One frame of an already-open source, so a multi-frame file is opened once.
+    static func load(
+        _ src: CGImageSource, url: URL, covering target: CGSize, index: Int
+    ) throws -> SourceImage {
+        guard let props = CGImageSourceCopyPropertiesAtIndex(src, index, nil) as? [CFString: Any],
               let rawW = props[kCGImagePropertyPixelWidth] as? Int,
               let rawH = props[kCGImagePropertyPixelHeight] as? Int,
               rawW > 0, rawH > 0
@@ -71,7 +84,7 @@ public enum ImageLoader {
             // Asking for more than native does not upscale; ImageIO just returns native.
             kCGImageSourceThumbnailMaxPixelSize: max(1, needed),
         ]
-        guard let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, options as CFDictionary) else {
+        guard let cg = CGImageSourceCreateThumbnailAtIndex(src, index, options as CFDictionary) else {
             throw ImageLoadError.decodeFailed(url)
         }
         return SourceImage(image: cg, nativeSize: CGSize(width: nativeW, height: nativeH))

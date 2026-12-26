@@ -7,6 +7,7 @@ import UniformTypeIdentifiers
 
 public enum ApplyError: Error, CustomStringConvertible {
     case pngEncodeFailed(URL)
+    case heicEncodeFailed(URL)
     case setFailed(display: String, underlying: Error)
     case readBackMismatch(display: String, expected: String, actual: String?)
     case noMatchingDisplays(requested: [String])
@@ -17,6 +18,8 @@ public enum ApplyError: Error, CustomStringConvertible {
             return "no attached display matches \(r.sorted().joined(separator: ", "))"
         case .pngEncodeFailed(let u):
             return "failed to encode PNG at \(u.path)"
+        case .heicEncodeFailed(let u):
+            return "failed to encode HEIC at \(u.path)"
         case .setFailed(let d, let e):
             return "setDesktopImageURL failed for \(d): \(e.localizedDescription)"
         case .readBackMismatch(let d, let expected, let actual):
@@ -35,6 +38,22 @@ public struct ApplyResult {
     public let cached: Bool
 }
 
+/// What a render set holds per display: PNGs for a still, HEICs for a dynamic wallpaper.
+public enum OutputKind {
+    case png, heic
+
+    var fileExtension: String { self == .png ? "png" : "heic" }
+
+    /// Only dynamic output is salted, so static render keys stay as they were.
+    var keySalt: String { self == .png ? "" : "|dynamic-heic-v1" }
+
+    /// What `source` renders to. A file that cannot be inspected is treated as a still,
+    /// and fails in the render with the real error.
+    public static func of(_ source: URL) -> OutputKind {
+        ((try? DynamicWallpaper.detect(source)) ?? nil) == nil ? .png : .heic
+    }
+}
+
 public enum WallpaperApplier {
     /// Identity of a render: same source bytes + same physical arrangement => same
     /// directory. Hashes the PHYSICAL fingerprint, so a `layout nudge` invalidates it;
@@ -48,26 +67,64 @@ public enum WallpaperApplier {
     /// unchanged inputs.
     static let renderer = "v2-source-colour-space"
 
-    public static func renderKey(source: URL, layout: PhysicalLayout) -> String {
+    public static func renderKey(
+        source: URL, layout: PhysicalLayout, kind: OutputKind = .png
+    ) -> String {
         let attrs = try? FileManager.default.attributesOfItem(atPath: source.path)
         let mtime = (attrs?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
         let size = (attrs?[.size] as? NSNumber)?.intValue ?? 0
-        return sha256Hex("\(renderer)|\(source.path)|\(mtime)|\(size)|\(layout.fingerprint)")
+        return sha256Hex("\(renderer)|\(source.path)|\(mtime)|\(size)|\(layout.fingerprint)\(kind.keySalt)")
     }
 
     /// Encodes to a sibling temp file and swaps it in, so a file that exists is complete.
     /// `materialize` tests the cache by existence alone, so a PNG truncated by a crash
     /// would otherwise be served as a hit forever.
     public static func writePNG(_ image: CGImage, to url: URL) throws {
+        try writeAtomically(to: url) { tmp in
+            guard let dest = CGImageDestinationCreateWithURL(
+                tmp as CFURL, UTType.png.identifier as CFString, 1, nil
+            ) else { throw ApplyError.pngEncodeFailed(url) }
+            CGImageDestinationAddImage(dest, image, nil)
+            guard CGImageDestinationFinalize(dest) else { throw ApplyError.pngEncodeFailed(url) }
+        }
+    }
+
+    /// Encodes `frameCount` frames, asked for in order, into one HEIC. Each frame is
+    /// released before the next is requested; `metadata` rides on frame 0.
+    public static func writeHEIC(
+        frameCount: Int, metadata: CGImageMetadata?, to url: URL,
+        frame: (Int) throws -> CGImage
+    ) throws {
+        try writeAtomically(to: url) { tmp in
+            guard let dest = CGImageDestinationCreateWithURL(
+                tmp as CFURL, UTType.heic.identifier as CFString, frameCount, nil
+            ) else { throw ApplyError.heicEncodeFailed(url) }
+            for i in 0..<frameCount {
+                try autoreleasepool {
+                    let image = try frame(i)
+                    if i == 0, let metadata {
+                        CGImageDestinationAddImageAndMetadata(dest, image, metadata, nil)
+                    } else {
+                        CGImageDestinationAddImage(dest, image, nil)
+                    }
+                }
+            }
+            guard CGImageDestinationFinalize(dest) else { throw ApplyError.heicEncodeFailed(url) }
+        }
+    }
+
+    private static func writeAtomically(to url: URL, _ encode: (URL) throws -> Void) throws {
         let tmp = url.deletingLastPathComponent()
             .appendingPathComponent(".\(url.lastPathComponent).\(UUID().uuidString).tmp")
-        defer { try? FileManager.default.removeItem(at: tmp) }
-
-        guard let dest = CGImageDestinationCreateWithURL(
-            tmp as CFURL, UTType.png.identifier as CFString, 1, nil
-        ) else { throw ApplyError.pngEncodeFailed(url) }
-        CGImageDestinationAddImage(dest, image, nil)
-        guard CGImageDestinationFinalize(dest) else { throw ApplyError.pngEncodeFailed(url) }
+        defer {
+            // ImageIO leaves a `.<tmp>-XXXXXX` sibling behind when an encode is abandoned.
+            let dir = tmp.deletingLastPathComponent()
+            for f in (try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? []
+            where f.hasPrefix(tmp.lastPathComponent) || f.hasPrefix("." + tmp.lastPathComponent) {
+                try? FileManager.default.removeItem(at: dir.appendingPathComponent(f))
+            }
+        }
+        try encode(tmp)
 
         if FileManager.default.fileExists(atPath: url.path) {
             _ = try FileManager.default.replaceItemAt(url, withItemAt: tmp)
@@ -82,13 +139,40 @@ public enum WallpaperApplier {
     public static func materialize(
         source: URL, layout: PhysicalLayout, render: () throws -> [RenderedScreen]
     ) throws -> [ApplyResult] {
+        try materialize(source: source, layout: layout, kind: .png) { dir in
+            try render().map { screen in
+                let url = screenFile(in: dir, uuid: screen.placement.uuid, kind: .png)
+                try writePNG(screen.image, to: url)
+                return ApplyResult(display: screen.display, url: url, cached: false)
+            }
+        }
+    }
+
+    /// The dynamic counterpart: `render` writes one display's HEIC to the URL it is given.
+    public static func materializeDynamic(
+        source: URL, layout: PhysicalLayout,
+        render: ((display: DisplayInfo, placement: Placement), URL) throws -> Void
+    ) throws -> [ApplyResult] {
+        try materialize(source: source, layout: layout, kind: .heic) { dir in
+            try layout.entries.map { entry in
+                let url = screenFile(in: dir, uuid: entry.placement.uuid, kind: .heic)
+                try render(entry, url)
+                return ApplyResult(display: entry.display, url: url, cached: false)
+            }
+        }
+    }
+
+    private static func materialize(
+        source: URL, layout: PhysicalLayout, kind: OutputKind,
+        write: (URL) throws -> [ApplyResult]
+    ) throws -> [ApplyResult] {
         try StateStore.ensureDirectories()
-        let key = renderKey(source: source, layout: layout)
+        let key = renderKey(source: source, layout: layout, kind: kind)
         let dir = StateStore.renderDirectory.appendingPathComponent(key, isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
 
         let fm = FileManager.default
-        let expected = layout.entries.map { screenFile(in: dir, uuid: $0.placement.uuid) }
+        let expected = layout.entries.map { screenFile(in: dir, uuid: $0.placement.uuid, kind: kind) }
         if expected.allSatisfy({ fm.fileExists(atPath: $0.path) }) {
             touch(dir)
             return zip(layout.entries.map(\.display), expected).map {
@@ -96,12 +180,7 @@ public enum WallpaperApplier {
             }
         }
 
-        var results: [ApplyResult] = []
-        for screen in try render() {
-            let url = screenFile(in: dir, uuid: screen.placement.uuid)
-            try writePNG(screen.image, to: url)
-            results.append(ApplyResult(display: screen.display, url: url, cached: false))
-        }
+        let results = try write(dir)
 
         // Drop anything this set still holds that the current layout does not name -
         // ID-named files from before the UUID switch, or a display since detached.
@@ -117,8 +196,8 @@ public enum WallpaperApplier {
 
     /// Per-display file name, keyed by UUID: the render key hashes the UUID-based physical
     /// fingerprint, so ID-named files miss after every reassignment.
-    static func screenFile(in dir: URL, uuid: String) -> URL {
-        dir.appendingPathComponent("screen_\(uuid).png")
+    static func screenFile(in dir: URL, uuid: String, kind: OutputKind = .png) -> URL {
+        dir.appendingPathComponent("screen_\(uuid).\(kind.fileExtension)")
     }
 
     /// Which of `displays` already show the file they would be set to, asked of the
@@ -132,10 +211,10 @@ public enum WallpaperApplier {
     /// the memo would pin a stale image for the whole TTL, where discarded it costs one
     /// arrival and repairs itself on the next switch.
     public static func alreadyShowing(
-        source: URL, layout: PhysicalLayout, displays: Set<String>
+        source: URL, layout: PhysicalLayout, displays: Set<String>, kind: OutputKind = .png
     ) -> Set<String> {
-        let dir = StateStore.renderDirectory
-            .appendingPathComponent(renderKey(source: source, layout: layout), isDirectory: true)
+        let dir = StateStore.renderDirectory.appendingPathComponent(
+            renderKey(source: source, layout: layout, kind: kind), isDirectory: true)
         let screensByID = Dictionary(
             uniqueKeysWithValues: NSScreen.screens.compactMap { screen -> (CGDirectDisplayID, NSScreen)? in
                 screen.displayID.map { ($0, screen) }
@@ -144,7 +223,7 @@ public enum WallpaperApplier {
         var shown: Set<String> = []
         for entry in layout.entries where displays.contains(entry.placement.uuid) {
             guard let screen = screensByID[entry.display.id] else { continue }
-            let target = screenFile(in: dir, uuid: entry.placement.uuid)
+            let target = screenFile(in: dir, uuid: entry.placement.uuid, kind: kind)
             if NSWorkspace.shared.desktopImageURL(for: screen)?.path == target.path {
                 shown.insert(entry.placement.uuid)
             }
