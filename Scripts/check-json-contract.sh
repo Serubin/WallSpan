@@ -123,6 +123,8 @@ expect_element_fields systemWallpapers "system list" name kind local path
 # Resolved before the layout loads, so these answer even with no display.
 expect_envelope applied   apply --system "No Such Wallpaper" --dry-run
 expect_envelope applied   apply --system "Sonoma Graphic" --dry-run
+touch "$SCRATCH/Wallspan Missing.madesktop"
+expect_envelope applied   apply "$SCRATCH/Wallspan Missing.madesktop" --dry-run
 # Nothing is cycling here, so this exercises the agent_not_running path.
 expect_envelope next      next
 # Error paths too: a caller cannot branch on a code it cannot parse.
