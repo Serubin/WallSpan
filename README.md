@@ -128,10 +128,27 @@ display, and the metadata is copied across, so macOS keeps switching frames by i
 `--dry-run` writes those files and prints their paths and the frame count.
 
 Anything else takes the usual PNG path, including a single-frame HEIC and a multi-frame one
-without that metadata. A dynamic file is decoded one frame at a time, but the encoder holds
-one display's crops until it finishes, so a 16-frame wallpaper uses about half a gigabyte
-while it renders. The first render takes a few seconds, and later ones come from the cache.
-`preview` shows frame 0 only. Sources over 32 frames are refused.
+without that metadata. `preview` shows frame 0 only. Sources over 32 frames are refused.
+
+Memory is bounded. Frames are rendered at no more than each panel's native pixels, so a
+scaled mode's larger backing store costs nothing visible. Each display renders in its own
+short-lived `wallspan` process, one after another, so memory does not add up across displays
+and the encoder's leftovers go away with the process. Frames after the first are held
+compressed until the file is written.
+
+Every render process is held to 2048 MiB (2 GiB). Before decoding anything, wallspan
+estimates the process's peak from the frame count, the largest display's render size, the
+decode size and the source file size, and refuses a source whose estimate is over the limit
+with `unsupported_wallpaper`. The limit is checked against that estimate before rendering;
+it is not enforced while rendering. The estimate is deliberately conservative: measured
+peaks are 20 to 37 percent below it.
+
+A 16-frame wallpaper such as Apple's fits on a native 6K panel (6016x3384), where it
+measured about 1 GiB against an estimate of 1.2 GiB. Longer sources, panels above 6K, very
+large source files and very large frames are accepted or refused by the estimate; a
+32-frame wallpaper of about 560 MiB on a 6K panel is refused. The first render is slower
+than a plain encode, roughly 5 to 15 seconds per 6K display depending on how busy the Mac
+is; later ones come from the cache.
 
 `wallspan system list` shows the wallpapers macOS ships, and `wallspan apply --system NAME`
 spans one by name (case-insensitive). Most are not on disk until you have picked them once

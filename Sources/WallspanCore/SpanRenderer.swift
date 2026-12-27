@@ -106,16 +106,24 @@ public enum SpanRenderer {
     ///
     /// Returns nil if `uuid` is not in `layout`, if it appears more than once (the crop would
     /// be ambiguous), or if the bitmap cannot be allocated. `debugOffset` is for
-    /// `MappingVerifier.selfTest` only.
+    /// `MappingVerifier.selfTest` only. `pixelSize` draws the same crop into a smaller bitmap.
     public static func renderDisplay(
-        source: CGImage, layout: PhysicalLayout, uuid: String, debugOffset: CGPoint = .zero
+        source: CGImage, layout: PhysicalLayout, uuid: String, debugOffset: CGPoint = .zero,
+        pixelSize: CGSize? = nil
     ) -> RenderedScreen? {
         let matches = layout.entries.filter { $0.placement.uuid == uuid }
         guard matches.count == 1, let (display, p) = matches.first else { return nil }
-        guard let ctx = context(pixelWidth: display.pixelWidth, pixelHeight: display.pixelHeight,
-                                colorSpace: renderSpace(for: source))
+        func pixels(_ v: CGFloat) -> Int { v.isFinite ? Int(min(max(v, 0), 1_000_000)) : 0 }
+        let w = pixelSize.map { pixels($0.width) } ?? display.pixelWidth
+        let h = pixelSize.map { pixels($0.height) } ?? display.pixelHeight
+        guard w > 0, h > 0, let ctx = context(pixelWidth: w, pixelHeight: h,
+                                              colorSpace: renderSpace(for: source))
         else { return nil }
         ctx.interpolationQuality = .high
+        if pixelSize != nil {
+            ctx.scaleBy(x: CGFloat(w) / CGFloat(display.pixelWidth),
+                        y: CGFloat(h) / CGFloat(display.pixelHeight))
+        }
 
         ctx.draw(source, in: drawRect(
             sourceSize: CGSize(width: source.width, height: source.height),

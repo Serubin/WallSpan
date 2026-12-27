@@ -71,6 +71,24 @@ final class SpanRendererTests: XCTestCase {
         }
     }
 
+    func testCappedRenderMatchesDownscaledFullRender() throws {
+        let layout = try PhysicalLayout(entries: [entry("A", x: 0, y: 0, w: 80, h: 60)])
+        let source = patterned(300, 200)
+        let full = try XCTUnwrap(SpanRenderer.renderDisplay(source: source, layout: layout, uuid: "A"))
+        let capped = try XCTUnwrap(SpanRenderer.renderDisplay(
+            source: source, layout: layout, uuid: "A", pixelSize: CGSize(width: 40, height: 30)))
+        XCTAssertEqual(capped.image.width, 40)
+        XCTAssertEqual(capped.image.height, 30)
+
+        let reference = bitmap(40, 30) { ctx in
+            ctx.interpolationQuality = .high
+            ctx.draw(full.image, in: CGRect(x: 0, y: 0, width: 40, height: 30))
+        }
+        let a = bytes(capped.image), b = bytes(reference)
+        let mean = Double(zip(a, b).reduce(0) { $0 + abs(Int($1.0) - Int($1.1)) }) / Double(a.count)
+        XCTAssertLessThan(mean, 8, "capped render drifts from the downscaled full render")
+    }
+
     func testRenderDisplayMatchesSourceSubRect() throws {
         let layout = try PhysicalLayout(entries: [
             entry("A", x: 0, y: 0, w: 40, h: 30),

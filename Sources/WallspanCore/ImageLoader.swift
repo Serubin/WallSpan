@@ -54,10 +54,8 @@ public enum ImageLoader {
         return try load(src, url: url, covering: target, index: index)
     }
 
-    /// One frame of an already-open source, so a multi-frame file is opened once.
-    static func load(
-        _ src: CGImageSource, url: URL, covering target: CGSize, index: Int
-    ) throws -> SourceImage {
+    /// Pixel dimensions of one frame from metadata alone, after EXIF orientation.
+    static func nativeSize(_ src: CGImageSource, url: URL, index: Int) throws -> CGSize {
         guard let props = CGImageSourceCopyPropertiesAtIndex(src, index, nil) as? [CFString: Any],
               let rawW = props[kCGImagePropertyPixelWidth] as? Int,
               let rawH = props[kCGImagePropertyPixelHeight] as? Int,
@@ -65,28 +63,51 @@ public enum ImageLoader {
         else {
             throw ImageLoadError.noDimensions(url)
         }
-
         // EXIF orientations 5-8 transpose the image. Aspect math must use post-transform
         // dimensions or a rotated photo gets cropped along the wrong axis.
         let orientation = props[kCGImagePropertyOrientation] as? Int ?? 1
         let transposed = orientation >= 5 && orientation <= 8
-        let nativeW = transposed ? rawH : rawW
-        let nativeH = transposed ? rawW : rawH
+        return CGSize(width: transposed ? rawH : rawW, height: transposed ? rawW : rawH)
+    }
 
+    /// How a frame will be decoded: the longest side asked of ImageIO, whether that
+    /// downsamples, and the bitmap's bytes. Never traps or exceeds the declared size.
+    struct DecodePlan: Equatable {
+        let maxPixel: Int
+        let downsamples: Bool
+        let bytes: Double
+    }
+
+    static func decodePlan(native: CGSize, covering target: CGSize) -> DecodePlan {
+        let w = max(1, Double(native.width)), h = max(1, Double(native.height))
+        let longest = max(w, h)
         // Aspect-FILL: scale so the source covers the target in both axes.
-        let fillScale = max(target.width / CGFloat(nativeW), target.height / CGFloat(nativeH))
-        let needed = Int((CGFloat(max(nativeW, nativeH)) * fillScale).rounded(.up))
+        let fillScale = max(Double(target.width) / w, Double(target.height) / h)
+        var needed = (longest * fillScale).rounded(.up)
+        if !needed.isFinite { needed = longest }
+        let pixels = min(longest, max(1, needed))
+        let ratio = pixels / longest
+        return DecodePlan(maxPixel: Int(pixels), downsamples: pixels < longest,
+                          bytes: (w * ratio).rounded(.up) * (h * ratio).rounded(.up) * 4)
+    }
+
+    /// One frame of an already-open source, so a multi-frame file is opened once.
+    static func load(
+        _ src: CGImageSource, url: URL, covering target: CGSize, index: Int
+    ) throws -> SourceImage {
+        let native = try nativeSize(src, url: url, index: index)
+        let plan = decodePlan(native: native, covering: target)
 
         let options: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceCreateThumbnailWithTransform: true,   // applies EXIF orientation
             kCGImageSourceShouldCacheImmediately: true,
-            // Asking for more than native does not upscale; ImageIO just returns native.
-            kCGImageSourceThumbnailMaxPixelSize: max(1, needed),
+            // Never above the declared size, so a decode cannot outgrow the header.
+            kCGImageSourceThumbnailMaxPixelSize: plan.maxPixel,
         ]
         guard let cg = CGImageSourceCreateThumbnailAtIndex(src, index, options as CFDictionary) else {
             throw ImageLoadError.decodeFailed(url)
         }
-        return SourceImage(image: cg, nativeSize: CGSize(width: nativeW, height: nativeH))
+        return SourceImage(image: cg, nativeSize: native)
     }
 }

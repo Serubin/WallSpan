@@ -136,6 +136,7 @@ echo "refused:"
 expect_refused cycle
 expect_refused selftest
 expect_refused preview
+expect_refused _render-dynamic
 expect_refused verify-mapping
 expect_refused bogus-subcommand
 
