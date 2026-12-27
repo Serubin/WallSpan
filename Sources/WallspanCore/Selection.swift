@@ -442,8 +442,8 @@ public enum SelectionPlan {
         public var skipped: [CycleStatus.Skipped]
     }
 
-    /// Takes the next usable entry, skipping and reporting the rest. At most one pass, so
-    /// a list with nothing usable ends instead of looping.
+    /// Takes the next usable entry, skipping and reporting the rest. Ends once every
+    /// distinct entry has been found unusable, so a list with nothing usable does not loop.
     public static func advance(
         walk: inout SelectionWalk, entries: [SelectionEntry],
         resolve: (SelectionEntry) -> SelectionResolver.Resolution
@@ -453,8 +453,12 @@ public enum SelectionPlan {
         var skipped = entries.filter { $0.key == nil }.map {
             CycleStatus.Skipped(entry: $0.label, problem: SelectionProblem.unrecognised.rawValue)
         }
-        for _ in 0..<walk.order.count {
-            guard let key = walk.next(), let entry = byKey[key] else { continue }
+        // A reshuffle mid-pass can repeat some keys and skip others, so count distinct keys.
+        let candidates = Set(walk.order).intersection(byKey.keys).count
+        var tried = Set<String>()
+        for _ in 0..<(2 * walk.order.count) {
+            guard tried.count < candidates else { break }
+            guard let key = walk.next(), let entry = byKey[key], tried.insert(key).inserted else { continue }
             let resolution = resolve(entry)
             if let url = resolution.url {
                 return Outcome(pick: Pick(key: key, url: url, kind: resolution.kind), skipped: skipped)
@@ -463,6 +467,18 @@ public enum SelectionPlan {
                 entry: key, problem: (resolution.problem ?? .noSuchFile).rawValue))
         }
         return Outcome(pick: nil, skipped: skipped)
+    }
+
+    /// The skips worth printing: those whose refusal was not already logged when recorded.
+    public static func skipsToLog(
+        _ skipped: [CycleStatus.Skipped], alreadyLogged: Set<String>
+    ) -> [CycleStatus.Skipped] {
+        skipped.filter { !alreadyLogged.contains($0.entry) }
+    }
+
+    /// Names a set of skips regardless of the order they were met in.
+    public static func unavailableKey(_ skipped: [CycleStatus.Skipped]) -> String {
+        skipped.map { "\($0.entry)\u{0}\($0.problem)" }.sorted().joined(separator: "\u{1}")
     }
 
     /// The `lastError` for a list with nothing usable.

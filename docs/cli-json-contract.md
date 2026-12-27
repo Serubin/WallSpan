@@ -135,7 +135,9 @@ countdown for a cycler that died an hour ago.
 - `selectionError` — `null`, or why `selection.json` cannot be read.
 - `skipped` — `[{entry, problem}]` the last advance or hold check could not use, empty when
   nothing was skipped. `entry` is `system:<name>` or `file:<path>`; `problem` is a `selection`
-  problem below. A skipped entry is still in the list.
+  problem below. A skipped entry is still in the list. An entry the cycler refused as over the
+  render-memory or frame limit is reported as `unsupported_wallpaper` and skipped until its
+  file or the display layout changes.
 
 ### The chosen list
 

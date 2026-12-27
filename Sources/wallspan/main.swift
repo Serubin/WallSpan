@@ -920,6 +920,22 @@ enum ApplyOrigin {
     }
 }
 
+/// A render the memory or frame limit refused, with the file as it was before the render read it.
+struct RefusedRender: Error, CustomStringConvertible {
+    let identity: RefusedImages.FileIdentity?
+    let reason: String
+    var description: String { reason }
+
+    /// The reason when `error` is an unsupported-wallpaper refusal, unwrapping a descriptor's.
+    static func reason(of error: Error) -> String? {
+        switch error {
+        case WallpaperError.unsupported(let why): return why
+        case let e as DescriptorError: return reason(of: e.underlying)
+        default: return nil
+        }
+    }
+}
+
 /// Held globally because CGDisplayRegisterReconfigurationCallback takes a C function
 /// pointer, which cannot capture context.
 final class Cycler {
@@ -936,6 +952,12 @@ final class Cycler {
     var selectionMTime: Date?
     var selectionError: String?
     var skipped: [CycleStatus.Skipped] = []
+    /// Images refused as unsupported on the current layout, so they are skipped, not retried.
+    var refused = RefusedImages()
+    var unavailableGate = RepeatGate()
+    var folderRefusedGate = RepeatGate()
+    /// The last folder advance found every image refused.
+    var folderAllRefused = false
     /// The last advance or hold check found nothing usable, so the watch looks again.
     var awaitingUsable = false
     let resolver = SelectionResolver()
@@ -1163,9 +1185,13 @@ final class Cycler {
     }
 
     /// Records what an advance or hold check skipped; `error` replaces `lastError` when given.
-    func recordSkipped(_ list: [CycleStatus.Skipped], error: String? = nil) {
+    func recordSkipped(
+        _ list: [CycleStatus.Skipped], error: String? = nil, alreadyLogged: Set<String> = []
+    ) {
         skipped = list
-        for item in list { print("[\(timestamp())] skipped \(item.entry): \(item.problem)") }
+        for item in SelectionPlan.skipsToLog(list, alreadyLogged: alreadyLogged) {
+            print("[\(timestamp())] skipped \(item.entry): \(item.problem)")
+        }
         var status = StatusStore.load()
         status.skipped = list
         if let error { status.lastError = error }
@@ -1187,7 +1213,9 @@ final class Cycler {
         guard SelectionPlan.shouldApplyForEntry(
             awaiting: awaitingUsable, source: source, currentKey: currentKey, paused: config.paused,
             busy: applying || pendingImage != nil || renders.isRendering,
-            resolutions: { resolver.resolveAll(source.entries) }
+            resolutions: {
+                resolver.resolveAll(source.entries).map { refused.filter($0, layout: layout.fingerprint).resolution }
+            }
         ) else { return }
         print("[\(timestamp())] a chosen wallpaper is available now: applying")
         retryWork?.cancel()
@@ -1207,8 +1235,9 @@ final class Cycler {
         }
         // Before the idle gate: a hold never waits for the user, and must not log a deferral.
         cancelIdleWait()
+        let held = refused.filter(resolver.resolve(entry), layout: layout.fingerprint)
         let decision = SelectionPlan.hold(
-            key: entry.key, resolution: resolver.resolve(entry), currentKey: currentKey, current: current,
+            key: entry.key, resolution: held.resolution, currentKey: currentKey, current: current,
             layoutDrawn: current != nil && !drawn.needsRepair(
                 hasImage: true, renderPending: pendingImage != nil, layout: layout.fingerprint))
         switch decision {
@@ -1233,7 +1262,9 @@ final class Cycler {
         case .unusable(let problem, _):
             awaitingUsable = true
             let list = [CycleStatus.Skipped(entry: entry.label, problem: problem.rawValue)]
-            recordSkipped(list + ignored, error: SelectionPlan.unavailableMessage(total: 1, skipped: list))
+            recordSkipped(
+                list + ignored, error: SelectionPlan.unavailableMessage(total: 1, skipped: list),
+                alreadyLogged: held.refused ? Set(entry.key.map { [$0] } ?? []) : [])
         }
     }
 
@@ -1271,9 +1302,16 @@ final class Cycler {
             selectionWalk = SelectionWalk(
                 keys: source.keys, shuffled: config.shuffle, resuming: StateStore.load())
         }
+        let fingerprint = layout.fingerprint
+        let resolutions = resolver.resolveAll(entries)
+        refused.prune(keeping: Set(resolutions.compactMap { $0.url?.path }), layout: fingerprint)
         var table: [String: SelectionResolver.Resolution] = [:]
-        for (entry, resolution) in zip(entries, resolver.resolveAll(entries)) {
-            if let key = entry.key { table[key] = resolution }
+        var refusedKeys = Set<String>()
+        for (entry, resolution) in zip(entries, resolutions) {
+            guard let key = entry.key else { continue }
+            let filtered = refused.filter(resolution, layout: fingerprint)
+            table[key] = filtered.resolution
+            if filtered.refused { refusedKeys.insert(key) }
         }
         let outcome = SelectionPlan.advance(walk: &selectionWalk!, entries: entries) {
             $0.key.flatMap { table[$0] } ?? SelectionResolver.Resolution(problem: .unrecognised)
@@ -1282,8 +1320,10 @@ final class Cycler {
             // Nothing changes: the desktop keeps what it shows while the backoff retries.
             awaitingUsable = true
             let message = SelectionPlan.unavailableMessage(total: entries.count, skipped: outcome.skipped)
-            print("[\(timestamp())] \(message)")
-            recordSkipped(outcome.skipped, error: message)
+            if unavailableGate.shouldPrint(SelectionPlan.unavailableKey(outcome.skipped)) {
+                print("[\(timestamp())] \(message)")
+            }
+            recordSkipped(outcome.skipped, error: message, alreadyLogged: refusedKeys)
             persistWalk()
             scheduleRetry()
             return
@@ -1292,7 +1332,7 @@ final class Cycler {
         retryDelay = 15
         retryWork?.cancel()
         retryWork = nil
-        recordSkipped(outcome.skipped)
+        recordSkipped(outcome.skipped, alreadyLogged: refusedKeys)
         let position = "\(selectionWalk!.index)/\(selectionWalk!.order.count)"
         print("[\(timestamp())] \(position)  \(pick.key)")
         pendingKey = pick.key
@@ -1391,8 +1431,11 @@ final class Cycler {
 
     /// Re-renders `current` when the render that carried a layout change did not land.
     func repairLayout() {
-        guard let img = current, drawn.needsRepair(
-            hasImage: true, renderPending: pendingImage != nil, layout: layout.fingerprint
+        guard let img = RefusedImages.repairTarget(
+            current: current,
+            needsRepair: drawn.needsRepair(
+                hasImage: true, renderPending: pendingImage != nil, layout: layout.fingerprint),
+            isRefused: { refused.isRefused($0, layout: layout.fingerprint) }
         ) else { return }
         startApply(image: img, layout: layout, origin: .layout)
     }
@@ -1463,10 +1506,33 @@ final class Cycler {
         pendingImage = image
         pendingOrigin = origin
         renders.request(
-            work: { cancel in try renderStep(image: image, layout: layout, cancellation: cancel) },
+            work: { cancel in
+                // Before the render reads the file, so a swap mid-render reads as a change.
+                let identity = RefusedImages.identity(of: image)
+                do {
+                    return try renderStep(image: image, layout: layout, cancellation: cancel)
+                } catch {
+                    guard let reason = RefusedRender.reason(of: error) else { throw error }
+                    throw RefusedRender(identity: identity, reason: reason)
+                }
+            },
             commit: { [weak self] result in
                 self?.finishApply(result, image: image, layout: layout, displays: displays, origin: origin)
             })
+    }
+
+    /// Starts the next image after a refused advance, with the same `fromTick`; false when
+    /// nothing was started. Bounded: each fresh refusal is recorded, and a known one is skipped.
+    func moveOnAfterRefusal(fromSelection: Bool, fromTick: Bool) -> Bool {
+        guard fromSelection == source.isSelection else { return false }
+        if !fromSelection {
+            advance(fromTick: fromTick)
+        } else if source.holdsOne {
+            holdCheck(manual: false, fromTick: fromTick)
+        } else {
+            advanceSelection(fromTick: fromTick)
+        }
+        return pendingImage != nil
     }
 
     func finishApply(
@@ -1486,15 +1552,25 @@ final class Cycler {
         if origin.isAdvance { pendingKey = nil }
         var failure: String?
         var rendered: RenderedSet?
+        var wasRefused = false
         switch result {
         case .success(let set): rendered = set
+        case .failure(let error as RefusedRender):
+            wasRefused = true
+            failure = error.reason
+            if refused.record(
+                path: image.path, identity: error.identity, layout: layout.fingerprint, reason: error.reason
+            ) {
+                print("[\(timestamp())] refused \(image.lastPathComponent): \(error.reason); "
+                      + "skipping it until the file or display layout changes")
+            }
         case .failure(let error):
             FileHandle.standardError.write("  failed: \(error)\n".data(using: .utf8)!)
             failure = "\(error)"
         }
 
         switch origin {
-        case .advance(let position, _):
+        case .advance(let position, let fromTick):
             if let rendered {
                 current = image
                 currentKey = key
@@ -1509,7 +1585,14 @@ final class Cycler {
                     try? StateStore.save(state)
                 }
                 failure = commitRendered(rendered, layout: layout)
-                if failure == nil { drawn.drew(layout.fingerprint) } else { drawn.forget() }
+                if failure == nil {
+                    drawn.drew(layout.fingerprint)
+                    unavailableGate.shouldPrint(nil)
+                    folderRefusedGate.shouldPrint(nil)
+                    folderAllRefused = false
+                } else {
+                    drawn.forget()
+                }
             }
             var status = StatusStore.load()
             status.position = position
@@ -1535,7 +1618,10 @@ final class Cycler {
                 playlist?.persist(into: &after)
             }
             try? StateStore.save(after)
-            if rendered == nil { repairLayout() }
+            if rendered == nil {
+                if wasRefused, moveOnAfterRefusal(fromSelection: key != nil, fromTick: fromTick) { break }
+                repairLayout()
+            }
         case .layout:
             if let rendered, commitRendered(rendered, layout: layout, displays: displays) == nil,
                displays == nil {
@@ -1564,6 +1650,7 @@ final class Cycler {
             coalescedTick = (coalescedTick ?? true) && scheduled
             return
         }
+        refused.endChain()
         reloadConfigIfChanged()
         // After the reload, so a resume written to the config takes effect on this tick
         // rather than the one after it.
@@ -1650,6 +1737,7 @@ final class Cycler {
             pendingNext = true
             return
         }
+        refused.endChain()
         reloadConfigIfChanged()
         refreshSelectionIfModified()
         if source.isSelection {
@@ -1679,12 +1767,31 @@ final class Cycler {
         // And a pending idle wait: `next` or a resume arriving mid-wait is the change the
         // wait was holding, and leaving it armed would consume a second playlist entry.
         cancelIdleWait()
-        let image = playlist!.next()
+        let fingerprint = layout.fingerprint
+        refused.prune(keeping: Set(playlist!.order.map(\.path)), layout: fingerprint)
+        guard let image = playlist!.nextRenderable(isRefused: { refused.isRefused($0, layout: fingerprint) })
+        else {
+            reportFolderRefused(manual: !fromTick)
+            return
+        }
+        folderAllRefused = false
         // After next(), index is the 1-based position of the item just returned; reading
         // it before misreports the wraparound tick.
         let position = "\(playlist!.index)/\(playlist!.order.count)"
         print("[\(timestamp())] \(position)  \(image.lastPathComponent)")
         startApply(image: image, layout: layout, origin: .advance(position: position, fromTick: fromTick))
+    }
+
+    /// Every image in the folder is refused: renders nothing, and says so once per folder.
+    func reportFolderRefused(manual: Bool) {
+        folderAllRefused = true
+        let dir = playlist?.directory.path ?? ""
+        let message = "every image in \(dir) is refused on this display layout"
+        if manual || folderRefusedGate.shouldPrint(dir) { print("[\(timestamp())] \(message)") }
+        var status = StatusStore.load()
+        guard status.lastError != message else { return }
+        status.lastError = message
+        StatusStore.save(status)
     }
 
     /// Display arrangement or calibration changed: re-render the *current* image for the new
@@ -1703,6 +1810,10 @@ final class Cycler {
             guard let newLayout = try? PhysicalLayoutStore.current() else { return }
             guard newLayout.fingerprint != self.layout.fingerprint else { return }
             self.layout = newLayout
+            self.refused.endChain()
+            self.refused.prune(keeping: self.refused.paths, layout: newLayout.fingerprint)
+            self.unavailableGate.shouldPrint(nil)
+            self.folderRefusedGate.shouldPrint(nil)
             print("[\(timestamp())] layout changed -> "
                   + "union \(Int(newLayout.unionMM.width))x\(Int(newLayout.unionMM.height))mm, re-rendering")
             // Spaces this apply cannot reach still hold the render for the old layout.
@@ -1711,6 +1822,8 @@ final class Cycler {
             if let img = self.pendingImage ?? self.current {
                 self.startApply(image: img, layout: newLayout, origin: self.pendingOrigin ?? .layout)
             }
+            // Every folder image was refused on the old layout: try again now, not at the interval.
+            if self.folderAllRefused, !self.config.paused { self.tick() }
         }
         debounce = work
         // Reconfiguration fires repeatedly per change; settle before reacting.
@@ -1741,7 +1854,8 @@ final class Cycler {
                 layout: layout, displays: displays)
         } else if renders.isRendering {
             spaceRerun = true
-        } else {
+        } else if RefusedImages.spaceTarget(
+            current: img, isRefused: { refused.isRefused($0, layout: layout.fingerprint) }) != nil {
             startApply(image: img, layout: layout, origin: .space)
         }
     }
@@ -1759,7 +1873,10 @@ final class Cycler {
             guard let self else { return }
             // Re-arm, not skip: the Space we arrived on still needs the image.
             guard !self.applying else { self.spaceChanged(); return }
-            guard let img = self.current else { return }
+            guard let img = RefusedImages.spaceTarget(
+                current: self.current,
+                isRefused: { self.refused.isRefused($0, layout: self.layout.fingerprint) }
+            ) else { return }
             // Another user holds the console. Coverage recorded now would describe a
             // session we are not on, and returning to ours clears it anyway.
             guard SpaceTracker.isOnConsole else { return }

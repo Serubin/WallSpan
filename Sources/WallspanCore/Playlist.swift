@@ -113,6 +113,24 @@ public struct Playlist {
         return url
     }
 
+    /// The next image that is not refused; nil, with the walk untouched, when every one is.
+    public mutating func nextRenderable(isRefused: (URL) -> Bool) -> URL? {
+        var verdicts: [String: Bool] = [:]
+        func refused(_ url: URL) -> Bool {
+            if let known = verdicts[url.path] { return known }
+            let v = isRefused(url)
+            verdicts[url.path] = v
+            return v
+        }
+        guard order.contains(where: { !refused($0) }) else { return nil }
+        // A reshuffle keeps the same set, so a renderable image turns up within two passes.
+        for _ in 0..<(2 * order.count) {
+            let url = next()
+            if !refused(url) { return url }
+        }
+        return nil
+    }
+
     /// Takes back the entry `next()` just returned, if it is still the last one consumed.
     public mutating func unconsume(_ url: URL) {
         if index > 0, index <= order.count, order[index - 1] == url { index -= 1 }

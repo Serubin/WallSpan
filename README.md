@@ -219,6 +219,11 @@ large source files and very large frames are accepted or refused by the estimate
 than a plain encode, roughly 5 to 15 seconds per 6K display depending on how busy the Mac
 is; later ones come from the cache.
 
+While cycling, an image refused this way is logged once and skipped for the next one, in the
+folder, in a chosen list and in a list of one. It is tried again when the file is edited or
+replaced, or when the display layout changes. If every image is refused, `cycle` renders
+nothing, says so once and keeps running.
+
 `wallspan system list` shows the wallpapers macOS ships, and `wallspan apply --system NAME`
 spans one by name (case-insensitive). Most are not on disk until they are downloaded. wallspan
 looks for `<name>.heic` (the `mobileAssetID` in the wallpaper's `.madesktop`) in two folders:
