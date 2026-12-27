@@ -18,8 +18,9 @@ public struct DisplayInfo: Equatable, Codable {
     public let name: String
     public let frame: CGRect
     public let scale: CGFloat
-    /// The panel's own pixel grid, which a scaled mode's backing store can exceed. Not part
-    /// of any fingerprint: it only bounds how large a dynamic render is made.
+    /// The panel's own pixel grid, oriented like the backing store, which a scaled mode's
+    /// backing store can exceed. Not part of any fingerprint: it only bounds how large a
+    /// dynamic render is made.
     public var nativePixelSize: CGSize? = nil
 
     public var pixelWidth: Int { Int((frame.width * scale).rounded()) }
@@ -54,20 +55,37 @@ public struct DisplayInfo: Equatable, Codable {
         return pick.map { CGSize(width: $0.pixelWidth, height: $0.pixelHeight) }
     }
 
-    /// Native pixels of an attached display, swapped when the panel is rotated 90 or 270.
-    static func nativePixelSize(of id: CGDirectDisplayID) -> CGSize? {
+    /// Native pixels of an attached display, oriented to match its backing store. The mode
+    /// list is already rotated on some Macs and not on others, so rotation is not consulted.
+    static func nativePixelSize(of id: CGDirectDisplayID, backingPixels: CGSize) -> CGSize? {
         let options = [kCGDisplayShowDuplicateLowResolutionModes: true] as CFDictionary
         let modes = (CGDisplayCopyAllDisplayModes(id, options) as? [CGDisplayMode] ?? []).map {
             Mode(width: $0.width, height: $0.height, pixelWidth: $0.pixelWidth,
                  pixelHeight: $0.pixelHeight, ioFlags: $0.ioFlags)
         }
-        return nativePixelSize(modes: modes).map { swappedForRotation($0, degrees: CGDisplayRotation(id)) }
+        guard let native = nativePixelSize(modes: modes) else { return nil }
+        let current = CGDisplayCopyDisplayMode(id).map {
+            CGSize(width: $0.pixelWidth, height: $0.pixelHeight)
+        }
+        return orientedNative(native, currentModePixels: current, backingPixels: backingPixels)
     }
 
-    /// A panel turned 90 or 270 degrees shows its native grid transposed.
-    static func swappedForRotation(_ size: CGSize, degrees: Double) -> CGSize {
-        guard degrees.isFinite, Int(degrees.rounded()) % 180 == 90 else { return size }
-        return CGSize(width: size.height, height: size.width)
+    /// `native` transposed only when the current mode is the backing store turned on its
+    /// side, i.e. the mode list is unrotated while the screen is rotated. Whole pixels.
+    static func orientedNative(
+        _ native: CGSize, currentModePixels: CGSize?, backingPixels: CGSize
+    ) -> CGSize {
+        guard let mode = currentModePixels,
+              let m = wholePixels(mode), let b = wholePixels(backingPixels),
+              m != b, m == (width: b.height, height: b.width)
+        else { return native }
+        return CGSize(width: native.height, height: native.width)
+    }
+
+    private static func wholePixels(_ size: CGSize) -> (width: Int, height: Int)? {
+        guard size.width.isFinite, size.height.isFinite,
+              abs(size.width) < 1e9, abs(size.height) < 1e9 else { return nil }
+        return (Int(size.width.rounded()), Int(size.height.rounded()))
     }
 }
 
@@ -96,12 +114,15 @@ public struct Layout {
     public static func current() throws -> Layout {
         let infos = NSScreen.screens.compactMap { screen -> DisplayInfo? in
             guard let id = screen.displayID else { return nil }
+            let backing = CGSize(
+                width: (screen.frame.width * screen.backingScaleFactor).rounded(),
+                height: (screen.frame.height * screen.backingScaleFactor).rounded())
             return DisplayInfo(
                 id: id,
                 name: screen.localizedName,
                 frame: screen.frame,
                 scale: screen.backingScaleFactor,
-                nativePixelSize: DisplayInfo.nativePixelSize(of: id)
+                nativePixelSize: DisplayInfo.nativePixelSize(of: id, backingPixels: backing)
             )
         }
         return try Layout(displays: infos)

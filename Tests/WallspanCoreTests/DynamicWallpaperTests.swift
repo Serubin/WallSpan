@@ -173,6 +173,18 @@ final class DynamicWallpaperTests: XCTestCase {
                        "screen_u.heic")
     }
 
+    func testDynamicRenderKeyDropsPreFixRenders() throws {
+        let layout = try layout()
+        let src = dir.appendingPathComponent("x.heic")
+        let attrs = try? FileManager.default.attributesOfItem(atPath: src.path)
+        let mtime = (attrs?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+        let size = (attrs?[.size] as? NSNumber)?.intValue ?? 0
+        let base = "\(WallpaperApplier.renderer)|\(src.path)|\(mtime)|\(size)|\(layout.fingerprint)"
+        XCTAssertNotEqual(WallpaperApplier.renderKey(source: src, layout: layout, kind: .heic),
+                          sha256Hex(base + "|dynamic-heic-v2"))
+        XCTAssertEqual(WallpaperApplier.renderKey(source: src, layout: layout, kind: .png), sha256Hex(base))
+    }
+
     func testOutputKindFollowsDetection() throws {
         XCTAssertEqual(OutputKind.of(try makeHEIC("dyn.heic", frames: 2, tags: ["apr"])), .heic)
         XCTAssertEqual(OutputKind.of(try makeHEIC("plain.heic", frames: 2)), .png)
@@ -270,13 +282,57 @@ extension DynamicWallpaperTests {
         XCTAssertEqual(small.entries[0].display.renderPixelSize, CGSize(width: 100, height: 50))
     }
 
-    func testRotationSwapsNativeDimensions() {
-        let size = CGSize(width: 6016, height: 3384)
-        XCTAssertEqual(DisplayInfo.swappedForRotation(size, degrees: 90), CGSize(width: 3384, height: 6016))
-        XCTAssertEqual(DisplayInfo.swappedForRotation(size, degrees: 270), CGSize(width: 3384, height: 6016))
-        XCTAssertEqual(DisplayInfo.swappedForRotation(size, degrees: 0), size)
-        XCTAssertEqual(DisplayInfo.swappedForRotation(size, degrees: 180), size)
-        XCTAssertEqual(DisplayInfo.swappedForRotation(size, degrees: .nan), size)
+    private func oriented(
+        native: CGSize, mode: CGSize?, backing: CGSize
+    ) -> CGSize {
+        DisplayInfo.orientedNative(native, currentModePixels: mode, backingPixels: backing)
+    }
+
+    private func rendered(frame: CGSize, scale: CGFloat, native: CGSize) throws -> CGSize {
+        try display(w: frame.width * scale, h: frame.height * scale, scale: scale, native: native)
+            .entries[0].display.renderPixelSize
+    }
+
+    func testNativeOrientationFollowsCurrentMode() throws {
+        let portrait = CGSize(width: 1440, height: 2560), landscape = CGSize(width: 2560, height: 1440)
+        // Modes already rotated: the reported Dell, rotation 270.
+        let rotated = oriented(native: portrait, mode: portrait, backing: portrait)
+        XCTAssertEqual(rotated, portrait)
+        XCTAssertEqual(try rendered(frame: portrait, scale: 1, native: rotated), portrait)
+        // Modes reported unrotated.
+        let unrotated = oriented(native: landscape, mode: landscape, backing: portrait)
+        XCTAssertEqual(unrotated, portrait)
+        XCTAssertEqual(try rendered(frame: portrait, scale: 1, native: unrotated), portrait)
+        // Rotated HiDPI: backing 2880x5120, unrotated mode list.
+        let hiDPI = oriented(native: landscape, mode: CGSize(width: 5120, height: 2880),
+                             backing: CGSize(width: 2880, height: 5120))
+        XCTAssertEqual(hiDPI, portrait)
+        XCTAssertEqual(try rendered(frame: portrait, scale: 2, native: hiDPI), portrait)
+        // Everything else keeps native as reported.
+        let wide = CGSize(width: 3440, height: 1440)
+        XCTAssertEqual(oriented(native: wide, mode: wide, backing: wide), wide)
+        let square = CGSize(width: 1000, height: 1000)
+        XCTAssertEqual(oriented(native: landscape, mode: square, backing: square), landscape)
+        XCTAssertEqual(oriented(native: landscape, mode: nil, backing: portrait), landscape)
+        XCTAssertEqual(oriented(native: landscape, mode: CGSize(width: 1000, height: 700), backing: portrait),
+                       landscape)
+        XCTAssertEqual(oriented(native: landscape, mode: .zero, backing: .zero), landscape)
+        XCTAssertEqual(oriented(native: landscape, mode: CGSize(width: CGFloat.nan, height: 1), backing: portrait),
+                       landscape)
+    }
+
+    func testLetterboxedNearSquarePanelKeepsNativeCap() throws {
+        let native = CGSize(width: 2560, height: 2880)
+        let upright = oriented(native: native, mode: CGSize(width: 5120, height: 2880),
+                               backing: CGSize(width: 5120, height: 2880))
+        XCTAssertEqual(upright, native)
+        XCTAssertEqual(try rendered(frame: CGSize(width: 2560, height: 1440), scale: 2, native: upright),
+                       CGSize(width: 2560, height: 1440))
+        let turned = oriented(native: native, mode: CGSize(width: 5120, height: 2880),
+                              backing: CGSize(width: 2880, height: 5120))
+        XCTAssertEqual(turned, CGSize(width: 2880, height: 2560))
+        XCTAssertEqual(try rendered(frame: CGSize(width: 1440, height: 2560), scale: 2, native: turned),
+                       CGSize(width: 1440, height: 2560))
     }
 
     func testNativeModeWinsOverLargerModes() {
