@@ -159,12 +159,12 @@ public enum MappingVerifier {
         let space = SpanRenderer.renderSpace(for: source)
         guard let src = pixels(source, colorSpace: space) else { return [] }
         let srcSize = CGSize(width: source.width, height: source.height)
-        let placedMM = SpanRenderer.placement(source: srcSize, union: layout.unionMM)
 
         return rendered.compactMap { screen -> Report? in
             guard let out = pixels(screen.image, colorSpace: space) else { return nil }
             let draw = SpanRenderer.drawRect(
-                placedMM: placedMM, display: screen.display, placement: screen.placement
+                sourceSize: srcSize, layout: layout, display: screen.display,
+                placement: screen.placement
             )
             guard draw.width > 0, draw.height > 0 else { return nil }
 

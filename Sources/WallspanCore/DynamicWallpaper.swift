@@ -106,8 +106,8 @@ public enum DynamicWallpaper {
             frameCount: info.frameCount, metadata: metadata(for: info.tags), to: dest
         ) { index in
             let frame = try ImageLoader.load(src, url: url, covering: target, index: index)
-            guard let screen = SpanRenderer.render(
-                source: frame.image, layout: layout, entry: entry)
+            guard let screen = SpanRenderer.renderDisplay(
+                source: frame.image, layout: layout, uuid: entry.placement.uuid)
             else { throw ApplyError.heicEncodeFailed(dest) }
             return screen.image
         }
