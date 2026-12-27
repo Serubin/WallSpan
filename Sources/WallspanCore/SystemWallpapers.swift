@@ -22,16 +22,23 @@ public struct SystemWallpaper {
     public let source: Source?
     /// The file the Wallspan app writes this wallpaper to; nil unless a download can fill it.
     public let downloadPath: URL?
+    /// A small preview macOS keeps inside Desktop Pictures, when one exists.
+    public let thumbnailPath: URL?
+    /// What a dynamic wallpaper changes with; nil for stills and videos.
+    public let follows: DynamicWallpaper.Follows?
     public var isLocal: Bool { path != nil }
 
     public init(
-        name: String, kind: Kind, path: URL?, source: Source? = nil, downloadPath: URL? = nil
+        name: String, kind: Kind, path: URL?, source: Source? = nil, downloadPath: URL? = nil,
+        thumbnailPath: URL? = nil, follows: DynamicWallpaper.Follows? = nil
     ) {
         self.name = name
         self.kind = kind
         self.path = path
         self.source = source ?? (path == nil ? nil : .bundled)
         self.downloadPath = downloadPath
+        self.thumbnailPath = thumbnailPath
+        self.follows = follows
     }
 }
 
@@ -45,8 +52,8 @@ public struct DescriptorError: Error, CustomStringConvertible {
         let intro = "\(file) is a macOS wallpaper descriptor, not an image."
         switch underlying {
         case .notDownloaded:
-            return "\(intro) \"\(name)\" is not downloaded yet: download it from Built-in "
-                + "Wallpapers in the Wallspan menu bar app, or pick it once in System Settings "
+            return "\(intro) \"\(name)\" is not downloaded yet: download it from the "
+                + "Wallpapers window in the Wallspan menu bar app, or pick it once in System Settings "
                 + "> Wallpaper, then run wallspan apply --system \"\(name)\"."
         case .notFound:
             return "\(intro) No macOS wallpaper named \"\(name)\" is on this Mac; use "
@@ -96,17 +103,25 @@ public enum SystemWallpapers {
             let stem = url.deletingPathExtension().lastPathComponent
             switch url.pathExtension.lowercased() {
             case "heic":
+                let (kind, follows) = classify(imageAt: url)
                 found.append(SystemWallpaper(
-                    name: stem, kind: kind(ofImage: url), path: url, source: .bundled))
+                    name: stem, kind: kind, path: url, source: .bundled,
+                    thumbnailPath: thumbnail(
+                        descriptor: nil, name: stem, beside: nil, desktopPictures: desktopPictures),
+                    follows: follows))
             case "madesktop":
                 let plist = readPlist(url)
                 let assetID = (plist?["mobileAssetID"] as? String) ?? stem
-                let dynamic = (plist?["isDynamic"] as? Bool ?? false)
-                    || (plist?["isSolar"] as? Bool ?? false)
+                let solar = plist?["isSolar"] as? Bool ?? false
+                let dynamic = (plist?["isDynamic"] as? Bool ?? false) || solar
                 let hit = downloadedFile(assetID: assetID, in: downloads)
                 found.append(SystemWallpaper(
                     name: stem, kind: dynamic ? .dynamic : .still, path: hit?.file,
-                    source: hit?.source, downloadPath: downloadPath(assetID: assetID, in: downloads)))
+                    source: hit?.source, downloadPath: downloadPath(assetID: assetID, in: downloads),
+                    thumbnailPath: thumbnail(
+                        descriptor: plist?["thumbnailPath"] as? String, name: stem, beside: nil,
+                        desktopPictures: desktopPictures),
+                    follows: dynamic ? (solar ? .time : .appearance) : nil))
             default:
                 break
             }
@@ -121,8 +136,12 @@ public enum SystemWallpapers {
                 let stem = file.deletingPathExtension().lastPathComponent
                 switch file.pathExtension.lowercased() {
                 case "heic" where !stem.hasSuffix("Thumbnail"):
+                    let (kind, follows) = classify(imageAt: file)
                     found.append(SystemWallpaper(
-                        name: stem, kind: kind(ofImage: file), path: file, source: .bundled))
+                        name: stem, kind: kind, path: file, source: .bundled,
+                        thumbnailPath: thumbnail(
+                            descriptor: nil, name: stem, beside: dir, desktopPictures: desktopPictures),
+                        follows: follows))
                 case "mov":
                     let name = videoName(stem)
                     if videos[name] == nil { videos[name] = file }
@@ -328,8 +347,37 @@ public enum SystemWallpapers {
 
     // MARK: - helpers
 
-    private static func kind(ofImage url: URL) -> SystemWallpaper.Kind {
-        ((try? DynamicWallpaper.detect(url)) ?? nil) == nil ? .still : .dynamic
+    private static func classify(
+        imageAt url: URL
+    ) -> (SystemWallpaper.Kind, DynamicWallpaper.Follows?) {
+        guard ((try? DynamicWallpaper.detect(url)) ?? nil) != nil else { return (.still, nil) }
+        return (.dynamic, DynamicWallpaper.follows(url))
+    }
+
+    // MARK: - Thumbnails
+
+    /// The first existing preview of `name`: the descriptor's own path, then macOS's
+    /// `.thumbnails/<name>.heic`, then `<name> Thumbnail.png` in `beside`. Each must resolve,
+    /// symlinks followed, to a regular file inside `desktopPictures`.
+    static func thumbnail(
+        descriptor: String?, name: String, beside: URL?, desktopPictures: URL
+    ) -> URL? {
+        var candidates: [URL] = []
+        if let descriptor, descriptor.hasPrefix("/") {
+            candidates.append(URL(fileURLWithPath: descriptor))
+        }
+        if isPlainName(name) {
+            candidates.append(desktopPictures.appendingPathComponent(".thumbnails/\(name).heic"))
+            if let beside { candidates.append(beside.appendingPathComponent("\(name) Thumbnail.png")) }
+        }
+        guard let base = realPath(desktopPictures) else { return nil }
+        for url in candidates {
+            guard let real = realPath(url), real.path.hasPrefix(base.path + "/"),
+                  (try? real.resourceValues(forKeys: [.isRegularFileKey]))?.isRegularFile == true
+            else { continue }
+            return url
+        }
+        return nil
     }
 
     private static func readPlist(_ url: URL) -> [String: Any]? {

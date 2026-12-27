@@ -19,7 +19,7 @@ public enum WallpaperError: Error, CustomStringConvertible {
         case .renderFailed(let why): return why
         case .cancelled: return "render cancelled"
         case .notDownloaded(let name):
-            return "\"\(name)\" is not downloaded. Download it from Built-in Wallpapers in the "
+            return "\"\(name)\" is not downloaded. Download it from the Wallpapers window in the "
                 + "Wallspan menu bar app, or pick it once in System Settings > Wallpaper, then "
                 + "run this again. The wallspan CLI never downloads anything."
         case .notFound(let name):
@@ -61,6 +61,26 @@ public enum DynamicWallpaper {
             self.tags = tags
             self.frameSizes = frameSizes
         }
+    }
+
+    /// What a dynamic wallpaper changes with.
+    public enum Follows: String {
+        case time, appearance
+    }
+
+    /// `h24` and `solar` follow the sun; `apr` alone follows Light and Dark mode.
+    public static func follows(tagNames names: [String]) -> Follows? {
+        if names.contains("h24") || names.contains("solar") { return .time }
+        return names.contains("apr") ? .appearance : nil
+    }
+
+    /// What the HEIC at `url` follows, or nil for a still or an unreadable file. Reads
+    /// frame 0's metadata only; nothing is decoded.
+    public static func follows(_ url: URL) -> Follows? {
+        guard let src = CGImageSourceCreateWithURL(url as CFURL, nil),
+              CGImageSourceGetCount(src) > 1,
+              let md = CGImageSourceCopyMetadataAtIndex(src, 0, nil) else { return nil }
+        return follows(tagNames: appleDesktopTags(md).map(\.name))
     }
 
     /// nil for anything that is not dynamic. Reads metadata only; nothing is decoded.

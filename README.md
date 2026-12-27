@@ -74,29 +74,39 @@ across reboots.
 across logins. **Open Wallspan at Login** is separate and only brings the menu bar item
 back.
 
-### Built-in wallpapers
+### Wallpapers window
 
-**Built-in Wallpapers** (under **Change Every**) lists the wallpapers macOS ships with,
-Dynamic ones first and Still ones after. Pick one and Wallspan spans it across your
-displays, as `wallspan apply --system` does. A dynamic one is rendered as a dynamic
-wallpaper, which can take several seconds per display.
+**Wallpapers…** opens a window with a grid of previews: the wallpapers macOS ships (Dynamic
+first, then Still) and the images in your folder. Tick the ones you want and press **Apply**.
+The line above the button says what will happen before you do.
 
-- An entry that is not downloaded yet, and that Apple's catalogue lists, is clickable.
-  Clicking it asks first ("About N MB from Apple"), then downloads it with progress shown
-  in the submenu and **Cancel Download** below it. A download does not apply itself: when
-  it finishes the entry is an ordinary one, and you click it again to apply it. One
-  download runs at a time. See [Downloading built-in
+- **One ticked** wallpaper stays up and follows you to every desktop (Space) and display.
+- **Several ticked** rotate on the **Change Every** interval, in your order or shuffled,
+  exactly those. Built-ins and folder images can be mixed.
+- **Whole folder** cycles every image in your folder, as before. Your ticks are kept for
+  next time.
+- A dynamic wallpaper is labelled **Time of day** (it follows the sun, as Big Sur does) or
+  **Light and Dark** (it follows the appearance setting, as Iridescence does).
+- A built-in that is not downloaded and that Apple's catalogue lists has a **Download · N MB**
+  button on its preview. It asks first ("About N MB from Apple"), then the same preview shows
+  progress and a **Cancel** button. Cancelling or failing offers it again and leaves no
+  partial file. One download runs at a time, and closing the window does not stop it; the
+  menu reads **Wallpapers — Downloading 42%** meanwhile. See [Downloading built-in
   wallpapers](#downloading-built-in-wallpapers).
-- Greyed-out entries are not downloaded and cannot be offered, because Apple's catalogue is
-  missing on this Mac or does not list them. Pick each one once in System Settings >
-  Wallpaper (**Open Wallpaper Settings…** is in the submenu) and it becomes clickable.
-- Picking one while cycling is on turns cycling off, after you confirm. Your folder and
-  interval are kept, and **Enable Cycling** turns it back on. Pausing would not hold: the
-  cycler puts its own image back when displays change, even while paused.
-- If a `wallspan cycle` is running in a terminal, the entries are greyed out. Stop it
-  there first, as for **Enable Cycling**.
-- The list needs a `wallspan` that has the `system` command. With an older one the
-  submenu is hidden.
+- Built-ins that are not downloaded and cannot be offered, because Apple's catalogue is
+  missing on this Mac or does not list them, cannot be ticked. Pick each one once in System
+  Settings > Wallpaper (the window links to it) and it becomes tickable.
+- **Apply** needs background cycling, because that is what keeps the choice up and follows
+  Spaces. The button says when it will turn cycling on, restart it, switch it to this copy of
+  wallspan, or resume it from a pause. If a `wallspan cycle` is running in a terminal, Apply
+  writes the list for it to pick up and does not start a second cycler; a terminal started
+  as `wallspan cycle <folder>` keeps cycling that folder, and the window says so.
+- Previews are decoded at preview size, off the main thread, so a large folder stays
+  responsive. Tiles, ticks, **Download** and **Cancel** are all reachable by keyboard and
+  VoiceOver: arrow keys move between tiles, Space ticks one, Return applies.
+- The window needs a `wallspan` with `select`, `system` and `folder`. With an older one on
+  your PATH it opens with a banner saying so, offers the upgrade commands, and disables
+  ticking and Apply; **Choose Folder…** and **Enable Cycling** keep working.
 
 ## Calibrating your displays
 
@@ -138,6 +148,7 @@ wallspan info                                  # your displays, and how they're 
 wallspan preview img.jpg -o out.png            # see the crop without touching anything
 wallspan apply img.jpg                         # span it across every display
 wallspan system list                           # macOS's own wallpapers on this Mac
+wallspan folder list                           # the images in your folder
 wallspan apply --system "Sonoma"               # span one of them
 wallspan cycle ~/Pictures/Backgrounds --interval 15m
 wallspan select set system:Sonoma ~/Pictures/a.jpg  # cycle a chosen list instead of the folder
@@ -165,6 +176,9 @@ path to an image, and the two mix. A file whose name starts with `system:` is wr
   or a built-in not downloaded yet, is skipped and reported by `status`, and stays in the list.
 - `wallspan select folder` returns to cycling the folder, with its directory, interval and
   shuffle as you left them. The list is kept for next time.
+
+`wallspan folder list` prints the images in your configured folder that `cycle` would walk,
+which are the ones a chosen list can take from it.
 
 The list is stored in `selection.json`, beside `config.json`. A wallspan older than this
 ignores it and cycles the folder, so the app's own Pause button cannot wipe your choice.
@@ -226,9 +240,9 @@ network. Video wallpapers, such as Sonoma Graphic, are not supported.
 Only the menu bar app downloads; the CLI stays offline, and for a terminal the way to get
 a wallpaper is still System Settings > Wallpaper.
 
-- **When it uses the network.** Only after you click a not-downloaded wallpaper in
-  **Built-in Wallpapers** and confirm. An https GET goes to `updates.cdn-apple.com`, for
-  the URL in Apple's own catalogue. A redirect that stays on that host over https is
+- **When it uses the network.** Only after you click **Download** on a
+  not-downloaded wallpaper in the **Wallpapers** window and confirm. An https GET goes to
+  `updates.cdn-apple.com`, for the URL in Apple's own catalogue. A redirect that stays on that host over https is
   followed, and so makes a further GET; a redirect anywhere else, or to http, is refused.
   The app sets `User-Agent: Wallspan`, `Accept-Language: en` and `Accept-Encoding:
   identity`, sends no identifiers or cookies, and the system's networking adds its own

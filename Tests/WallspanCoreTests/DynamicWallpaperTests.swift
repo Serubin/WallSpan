@@ -77,6 +77,22 @@ final class DynamicWallpaperTests: XCTestCase {
         XCTAssertEqual(try DynamicWallpaper.detect(url)?.tagNames, ["h24", "solar"])
     }
 
+    func testFollowsMapsTagsToTimeOrAppearance() {
+        XCTAssertEqual(DynamicWallpaper.follows(tagNames: ["h24"]), .time)
+        XCTAssertEqual(DynamicWallpaper.follows(tagNames: ["solar"]), .time)
+        XCTAssertEqual(DynamicWallpaper.follows(tagNames: ["apr", "solar"]), .time)
+        XCTAssertEqual(DynamicWallpaper.follows(tagNames: ["apr"]), .appearance)
+        XCTAssertNil(DynamicWallpaper.follows(tagNames: []))
+    }
+
+    func testFollowsReadsTheFileMetadata() throws {
+        XCTAssertEqual(DynamicWallpaper.follows(try makeHEIC("a.heic", frames: 2, tags: ["apr"])), .appearance)
+        XCTAssertEqual(DynamicWallpaper.follows(try makeHEIC("t.heic", frames: 2, tags: ["h24"])), .time)
+        XCTAssertNil(DynamicWallpaper.follows(try makeHEIC("p.heic", frames: 2)))
+        XCTAssertNil(DynamicWallpaper.follows(try makeHEIC("one.heic", frames: 1, tags: ["apr"])))
+        XCTAssertNil(DynamicWallpaper.follows(dir.appendingPathComponent("missing.heic")))
+    }
+
     func testRejectsMultiFrameWithoutTags() throws {
         XCTAssertNil(try DynamicWallpaper.detect(makeHEIC("plain.heic", frames: 2)))
     }

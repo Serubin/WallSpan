@@ -464,6 +464,10 @@ extension Contract {
         public var source: String?
         /// Where the app saves this wallpaper's download; null when it cannot be downloaded.
         public var downloadPath: String?
+        /// A small preview inside macOS's Desktop Pictures; null when macOS has none.
+        public var thumbnailPath: String?
+        /// `time` for the time of day, `appearance` for Light and Dark; null for a still.
+        public var follows: String?
 
         public init(_ w: SystemWallpaper) {
             name = w.name
@@ -472,6 +476,8 @@ extension Contract {
             path = w.path?.path
             source = w.source?.rawValue
             downloadPath = w.downloadPath?.path
+            thumbnailPath = w.thumbnailPath?.path
+            follows = w.follows?.rawValue
         }
 
         // Synthesized encoding drops nil values; the contract promises an explicit null.
@@ -483,6 +489,56 @@ extension Contract {
             try c.encode(path, forKey: .path)
             try c.encode(source, forKey: .source)
             try c.encode(downloadPath, forKey: .downloadPath)
+            try c.encode(thumbnailPath, forKey: .thumbnailPath)
+            try c.encode(follows, forKey: .follows)
+        }
+    }
+
+    /// The images `folder list` found: what the playlist scan accepts, and so what a chosen
+    /// list can hold from the folder.
+    public struct FolderReport: Codable {
+        public struct Image: Codable {
+            public var path: String
+            /// `dynamic` or `static`.
+            public var wallpaperKind: String
+            /// `time`, `appearance` or null; see `SystemWallpaperReport.follows`.
+            public var follows: String?
+
+            public init(path: String, wallpaperKind: String, follows: String?) {
+                self.path = path
+                self.wallpaperKind = wallpaperKind
+                self.follows = follows
+            }
+
+            // Synthesized encoding drops nil values; the contract promises an explicit null.
+            public func encode(to encoder: Encoder) throws {
+                var c = encoder.container(keyedBy: CodingKeys.self)
+                try c.encode(path, forKey: .path)
+                try c.encode(wallpaperKind, forKey: .wallpaperKind)
+                try c.encode(follows, forKey: .follows)
+            }
+        }
+
+        public var directory: String
+        public var recursive: Bool
+        public var images: [Image]
+
+        public init(directory: String, recursive: Bool, images: [Image]) {
+            self.directory = directory
+            self.recursive = recursive
+            self.images = images
+        }
+
+        /// Scans `directory` exactly as the cycler does; throws what `Playlist.scan` throws.
+        public init(scanning directory: URL, recursive: Bool) throws {
+            self.init(
+                directory: directory.path, recursive: recursive,
+                images: try Playlist.scan(directory, recursive: recursive).map { url in
+                    let follows = DynamicWallpaper.follows(url)
+                    return Image(
+                        path: url.path, wallpaperKind: follows == nil ? "static" : "dynamic",
+                        follows: follows?.rawValue)
+                })
         }
     }
 }

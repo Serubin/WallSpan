@@ -84,18 +84,55 @@ final class CLIRunnerSystemTests: XCTestCase {
         XCTAssertEqual(try arguments(argv), ["system", "list", "--json"])
     }
 
-    func testApplySystemPassesExactlyOneEqualsArgument() throws {
-        let (runner, argv) = try stub(reply: #"{"schema":1,"applied":{}}"#)
-        try runner.applySystem("--odd name; rm -rf /")
-        XCTAssertEqual(try arguments(argv), ["apply", "--system=--odd name; rm -rf /", "--json"])
+    func testSetSelectionPassesEachEntryAsOneArgument() throws {
+        let (runner, argv) = try stub(reply: #"{"schema":1,"selection":{}}"#)
+        try runner.setSelection(["system:Big Sur; rm -rf /", "/Users/x/My Pictures/a b.png"])
+        XCTAssertEqual(try arguments(argv), [
+            "select", "set", "system:Big Sur; rm -rf /", "/Users/x/My Pictures/a b.png", "--json",
+        ])
     }
 
-    func testApplySystemSurfacesTheCLIsErrorCode() throws {
+    func testSetSelectionSurfacesTheCLIsErrorCode() throws {
         let (runner, _) = try stub(reply: #"""
-        {"schema":1,"error":{"code":"system_wallpaper_not_downloaded","message":"not downloaded"}}
+        {"schema":1,"error":{"code":"no_such_file","message":"no such file: /x"}}
         """#)
-        XCTAssertThrowsError(try runner.applySystem("Big Sur")) {
-            XCTAssertEqual(($0 as? Contract.Failure)?.code, "system_wallpaper_not_downloaded")
+        XCTAssertThrowsError(try runner.setSelection(["/x"])) {
+            XCTAssertEqual(($0 as? Contract.Failure)?.code, "no_such_file")
         }
+    }
+
+    func testSelectFolderInstallAgentAndResumeRunTheirCommands() throws {
+        let (runner, argv) = try stub(reply: #"{"schema":1,"config":{}}"#)
+        try runner.selectFolder()
+        XCTAssertEqual(try arguments(argv), ["select", "folder", "--json"])
+        try runner.installAgent(binary: "/Applications/Wallspan.app/Contents/Helpers/wallspan")
+        XCTAssertEqual(try arguments(argv), [
+            "agent", "install", "--binary",
+            "/Applications/Wallspan.app/Contents/Helpers/wallspan", "--json",
+        ])
+        try runner.resume()
+        XCTAssertEqual(try arguments(argv), ["resume", "--json"])
+    }
+
+    func testSelectionAndFolderDecodeTheirReplies() throws {
+        let (selection, argv) = try stub(reply: #"""
+        {"schema":1,"selection":{"active":true,"selectionPath":"/x","entries":[
+          {"kind":"system","name":"Sonoma","path":null,"resolvedPath":"/S/Sonoma.heic","wallpaperKind":"dynamic","problem":null},
+          {"kind":null,"name":null,"path":null,"resolvedPath":null,"wallpaperKind":null,"problem":"unrecognised_entry"}]}}
+        """#)
+        let list = try selection.selection()
+        XCTAssertTrue(list.active)
+        XCTAssertEqual(list.entries.map(\.kind), ["system", nil])
+        XCTAssertEqual(list.entries[1].problem, "unrecognised_entry")
+        XCTAssertEqual(try arguments(argv), ["select", "show", "--json"])
+
+        let (folder, folderArgv) = try stub(reply: #"""
+        {"schema":1,"folder":{"directory":"/P","recursive":false,"images":[
+          {"path":"/P/a.png","wallpaperKind":"static","follows":null},
+          {"path":"/P/b.heic","wallpaperKind":"dynamic","follows":"time"}]}}
+        """#)
+        let images = try folder.folderImages().images
+        XCTAssertEqual(images.map(\.follows), [nil, "time"])
+        XCTAssertEqual(try arguments(folderArgv), ["folder", "list", "--json"])
     }
 }

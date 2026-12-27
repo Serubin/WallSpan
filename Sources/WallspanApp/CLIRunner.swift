@@ -177,9 +177,30 @@ struct CLIRunner {
                  timeout: 10)
     }
 
-    /// `--system=<name>`, one argv element: a name starting with `--` is not read as a flag.
-    /// The long timeout is a dynamic render, 5 to 15 s per 6K display.
-    func applySystem(_ name: String) throws {
-        try run(["apply", "--system=\(name)"], timeout: 180)
+    func selection() throws -> Contract.Selection {
+        try json(Contract.Selection.self, key: "selection", ["select", "show"], timeout: 10)
+    }
+
+    /// Entries are `system:<name>` or an absolute path, each one argv element; the CLI
+    /// replaces the whole list and switches it on.
+    func setSelection(_ entries: [String]) throws {
+        try run(["select", "set"] + entries, timeout: 30)
+    }
+
+    /// Back to cycling the folder; the stored list is kept.
+    func selectFolder() throws {
+        try run(["select", "folder"], timeout: 30)
+    }
+
+    func folderImages() throws -> Contract.Folder {
+        try json(Contract.Folder.self, key: "folder", ["folder", "list"], timeout: 30)
+    }
+
+    func installAgent(binary: String) throws {
+        try run(["agent", "install", "--binary", binary], timeout: 60)
+    }
+
+    func resume() throws {
+        try run(["resume"], timeout: 10)
     }
 }

@@ -146,4 +146,49 @@ final class ContractTests: XCTestCase {
     func testSystemWallpapersDecodeAnEmptyArray() throws {
         XCTAssertEqual(try systemWallpapers(#"{"schema":1,"systemWallpapers":[]}"#), [])
     }
+
+    func testSystemWallpaperDecodesPreviewAndFollowsAndToleratesTheirAbsence() throws {
+        let list = try systemWallpapers(#"""
+        {"schema":1,"systemWallpapers":[
+          {"name":"Big Sur","kind":"dynamic","local":false,"thumbnailPath":"/System/Library/Desktop Pictures/.thumbnails/Big Sur.heic","follows":"time"},
+          {"name":"Old","kind":"static","local":true}]}
+        """#)
+        XCTAssertEqual(list[0].follows, "time")
+        XCTAssertEqual(list[0].thumbnailPath, "/System/Library/Desktop Pictures/.thumbnails/Big Sur.heic")
+        XCTAssertNil(list[1].follows)
+        XCTAssertNil(list[1].thumbnailPath)
+    }
+
+    func testStatusDecodesTheChosenListFieldsAndDefaultsThemForAnOlderCLI() throws {
+        let newer = try XCTUnwrap(envelope(Contract.Status.self, key: "status", #"""
+        {"schema":1,"status":{"running":true,"source":"selection","selectionCount":2,
+         "selectionError":null,"skipped":[{"entry":"system:Big Sur","problem":"system_wallpaper_not_downloaded"}]}}
+        """#).payload)
+        XCTAssertEqual(newer.source, "selection")
+        XCTAssertEqual(newer.selectionCount, 2)
+        XCTAssertEqual(newer.skipped, [.init(entry: "system:Big Sur", problem: "system_wallpaper_not_downloaded")])
+
+        let older = try XCTUnwrap(envelope(Contract.Status.self, key: "status",
+                                           #"{"schema":1,"status":{"running":false}}"#).payload)
+        XCTAssertEqual(older.source, "folder")
+        XCTAssertEqual(older.selectionCount, 0)
+        XCTAssertTrue(older.skipped.isEmpty)
+    }
+
+    func testSelectionKeepsAnEntryItDoesNotUnderstand() throws {
+        let selection = try XCTUnwrap(envelope(Contract.Selection.self, key: "selection", #"""
+        {"schema":1,"selection":{"active":true,"entries":[{"kind":"system","name":"Sonoma"},{"kind":null}]}}
+        """#).payload)
+        XCTAssertEqual(selection.entries.count, 2)
+        XCTAssertNil(selection.entries[1].kind)
+    }
+
+    func testFolderDecodesImagesAndToleratesMissingKeys() throws {
+        let folder = try XCTUnwrap(envelope(Contract.Folder.self, key: "folder", #"""
+        {"schema":1,"folder":{"directory":"/P","images":[{"path":"/P/a.png"},{"path":"/P/b.heic","wallpaperKind":"dynamic","follows":"appearance"}]}}
+        """#).payload)
+        XCTAssertEqual(folder.images.map(\.wallpaperKind), ["static", "dynamic"])
+        XCTAssertEqual(folder.images[1].follows, "appearance")
+        XCTAssertFalse(folder.recursive)
+    }
 }
