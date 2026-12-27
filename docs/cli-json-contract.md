@@ -132,18 +132,29 @@ countdown for a cycler that died an hour ago.
 - `tags` — the `apple_desktop` tags kept: any of `apr` (Light/Dark), `h24` (time of day) and
   `solar` (sun position). Empty for a still.
 
-`systemWallpapers` is an array of `{name, kind, local, path}`. `kind` is `dynamic`, `static`
-or `video`; only the first two can be applied. `local` is false when macOS has not
-downloaded the wallpaper, and `path` is then `null`; the key is always present. A caller that ignores `kind` values it
-does not know stays correct. `apply --system` takes `name`.
+`systemWallpapers` is an array of `{name, kind, local, path, source, downloadPath}`. `kind` is
+`dynamic`, `static` or `video`; only the first two can be applied. `local` is false when the
+wallpaper has not been downloaded, and `path` and `source` are then `null`; every key is
+always present. `source` is `bundled` (under `/System`), `macos` or `wallspan`. `downloadPath`
+is the file the app writes to download the wallpaper, or `null` when it has none (bundled
+and video wallpapers). A caller that ignores `kind` and `source` values it does not know
+stays correct. `apply --system` takes `name`.
+
+A downloaded wallpaper is `<mobileAssetID>.heic` in one of two folders. The app writes
+`~/Library/Application Support/wallspan/system-wallpapers/`; the CLI only reads it and never
+creates it. macOS writes `~/Library/Application Support/com.apple.mobileAssetDesktop/`. When
+both hold a usable file, `wallspan` wins (`source` says which). A partial, unreadable or
+non-HEIC file, or a link leading out of its folder, does not count, and the other folder is
+tried. The CLI makes no network request.
 
 `apply <path>.madesktop` resolves the descriptor by its file stem, exactly like
 `apply --system <stem>`, and never reads the file. `applied.image` is the resolved wallpaper,
-not the descriptor. A descriptor that cannot be applied fails with the same
-`system_wallpaper_not_downloaded` or `system_wallpaper_not_found` code as `--system`, and
-its `message` names the wallpaper and points to `--system`.
+not the descriptor. A descriptor that cannot be applied fails with the same code as `--system`
+and its `message` names the wallpaper and points to `--system`: `system_wallpaper_not_downloaded`,
+`system_wallpaper_not_found`, `bad_argument` (the name matches more than one wallpaper) or
+`unsupported_wallpaper` (a video).
 
-Both additions leave `schema` at 1. A caller feature-detects `system` in
+These additions leave `schema` at 1. A caller feature-detects `system` in
 `version`'s `commands`.
 
 ### Pause and next

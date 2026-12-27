@@ -9,11 +9,30 @@ public struct SystemWallpaper {
         case dynamic, still = "static", video
     }
 
+    /// Where the file on disk came from.
+    public enum Source: String {
+        case bundled, macos, wallspan
+    }
+
     public let name: String
     public let kind: Kind
-    /// The file on disk, or nil when macOS has not downloaded it.
+    /// The file on disk, or nil when it has not been downloaded.
     public let path: URL?
+    /// Nil exactly when `path` is.
+    public let source: Source?
+    /// The file the Wallspan app writes this wallpaper to; nil unless a download can fill it.
+    public let downloadPath: URL?
     public var isLocal: Bool { path != nil }
+
+    public init(
+        name: String, kind: Kind, path: URL?, source: Source? = nil, downloadPath: URL? = nil
+    ) {
+        self.name = name
+        self.kind = kind
+        self.path = path
+        self.source = source ?? (path == nil ? nil : .bundled)
+        self.downloadPath = downloadPath
+    }
 }
 
 /// A `.madesktop` path that does not lead to an image, explained in terms of `--system`.
@@ -37,17 +56,37 @@ public struct DescriptorError: Error, CustomStringConvertible {
     }
 }
 
-/// Offline lookup of macOS's built-in wallpapers. Reads local files only: a wallpaper macOS
-/// has not downloaded is reported as such, never fetched.
+/// Offline lookup of macOS's built-in wallpapers. Reads local files only: a wallpaper that
+/// has not been downloaded is reported as such, never fetched.
 public enum SystemWallpapers {
     public static let desktopPictures = URL(
         fileURLWithPath: "/System/Library/Desktop Pictures", isDirectory: true)
-    public static let assetRoot = URL(
-        fileURLWithPath: "/System/Library/AssetsV2/com_apple_MobileAsset_DesktopPicture",
-        isDirectory: true)
+
+    /// macOS's download cache: `<mobileAssetID>.heic`, absent until the first download.
+    public static var appleDownloads: URL {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("com.apple.mobileAssetDesktop", isDirectory: true)
+    }
+
+    /// A folder searched for downloaded wallpapers, and the source its files are reported as.
+    public struct Download {
+        public var source: SystemWallpaper.Source
+        public var folder: URL
+
+        public init(source: SystemWallpaper.Source, folder: URL) {
+            self.source = source
+            self.folder = folder
+        }
+
+        /// In precedence order: wallspan's own folder first, then macOS's.
+        public static var defaults: [Download] {
+            [Download(source: .wallspan, folder: StateStore.systemWallpaperDirectory),
+             Download(source: .macos, folder: appleDownloads)]
+        }
+    }
 
     public static func catalogue(
-        desktopPictures: URL = desktopPictures, assetRoot: URL = assetRoot
+        desktopPictures: URL = desktopPictures, downloads: [Download] = Download.defaults
     ) -> [SystemWallpaper] {
         let fm = FileManager.default
         var found: [SystemWallpaper] = []
@@ -56,15 +95,17 @@ public enum SystemWallpapers {
             let stem = url.deletingPathExtension().lastPathComponent
             switch url.pathExtension.lowercased() {
             case "heic":
-                found.append(SystemWallpaper(name: stem, kind: kind(ofImage: url), path: url))
+                found.append(SystemWallpaper(
+                    name: stem, kind: kind(ofImage: url), path: url, source: .bundled))
             case "madesktop":
                 let plist = readPlist(url)
                 let assetID = (plist?["mobileAssetID"] as? String) ?? stem
                 let dynamic = (plist?["isDynamic"] as? Bool ?? false)
                     || (plist?["isSolar"] as? Bool ?? false)
+                let hit = downloadedFile(assetID: assetID, in: downloads)
                 found.append(SystemWallpaper(
-                    name: stem, kind: dynamic ? .dynamic : .still,
-                    path: downloadedFile(assetID: assetID, root: assetRoot)))
+                    name: stem, kind: dynamic ? .dynamic : .still, path: hit?.file,
+                    source: hit?.source, downloadPath: downloadPath(assetID: assetID, in: downloads)))
             default:
                 break
             }
@@ -79,7 +120,8 @@ public enum SystemWallpapers {
                 let stem = file.deletingPathExtension().lastPathComponent
                 switch file.pathExtension.lowercased() {
                 case "heic" where !stem.hasSuffix("Thumbnail"):
-                    found.append(SystemWallpaper(name: stem, kind: kind(ofImage: file), path: file))
+                    found.append(SystemWallpaper(
+                        name: stem, kind: kind(ofImage: file), path: file, source: .bundled))
                 case "mov":
                     let name = videoName(stem)
                     if videos[name] == nil { videos[name] = file }
@@ -88,7 +130,7 @@ public enum SystemWallpapers {
                 }
             }
             for (name, file) in videos.sorted(by: { $0.key < $1.key }) {
-                found.append(SystemWallpaper(name: name, kind: .video, path: file))
+                found.append(SystemWallpaper(name: name, kind: .video, path: file, source: .bundled))
             }
         }
         return found.sorted {
@@ -99,9 +141,9 @@ public enum SystemWallpapers {
     /// Exact-case match first, then case-insensitive. Among duplicates: still beats video,
     /// local beats not downloaded, dynamic beats static; a tie that remains is ambiguous.
     public static func resolve(
-        _ name: String, desktopPictures: URL = desktopPictures, assetRoot: URL = assetRoot
+        _ name: String, desktopPictures: URL = desktopPictures, downloads: [Download] = Download.defaults
     ) throws -> SystemWallpaper {
-        let all = catalogue(desktopPictures: desktopPictures, assetRoot: assetRoot)
+        let all = catalogue(desktopPictures: desktopPictures, downloads: downloads)
         var matches = all.filter { $0.name == name }
         if matches.isEmpty {
             matches = all.filter { $0.name.caseInsensitiveCompare(name) == .orderedSame }
@@ -124,9 +166,9 @@ public enum SystemWallpapers {
 
     /// The file `apply --system` should render, or the reason it cannot.
     public static func file(
-        for name: String, desktopPictures: URL = desktopPictures, assetRoot: URL = assetRoot
+        for name: String, desktopPictures: URL = desktopPictures, downloads: [Download] = Download.defaults
     ) throws -> URL {
-        let wallpaper = try resolve(name, desktopPictures: desktopPictures, assetRoot: assetRoot)
+        let wallpaper = try resolve(name, desktopPictures: desktopPictures, downloads: downloads)
         if wallpaper.kind == .video {
             throw WallpaperError.unsupported(
                 "\"\(wallpaper.name)\" is a video wallpaper; wallspan spans images, not video")
@@ -143,11 +185,12 @@ public enum SystemWallpapers {
     /// The file `apply <path>.madesktop` should render: the wallpaper named by the file stem,
     /// found exactly as `apply --system` finds it. The descriptor itself is never read.
     public static func file(
-        forDescriptor url: URL, desktopPictures: URL = desktopPictures, assetRoot: URL = assetRoot
+        forDescriptor url: URL, desktopPictures: URL = desktopPictures,
+        downloads: [Download] = Download.defaults
     ) throws -> URL {
         let name = url.deletingPathExtension().lastPathComponent
         do {
-            return try file(for: name, desktopPictures: desktopPictures, assetRoot: assetRoot)
+            return try file(for: name, desktopPictures: desktopPictures, downloads: downloads)
         } catch let error as WallpaperError {
             throw DescriptorError(file: url.lastPathComponent, name: name, underlying: error)
         }
@@ -162,54 +205,119 @@ public enum SystemWallpapers {
         return name
     }
 
-    // MARK: - MobileAsset lookup
+    // MARK: - Downloaded wallpapers
 
-    /// Modelled on `com_apple_MobileAsset_SafariBackgroundImage` (`<hash>.asset/Info.plist`
-    /// plus `AssetData/`); unverified for this asset type, so every miss is "not downloaded".
-    static func downloadedFile(assetID: String, root: URL) -> URL? {
-        var candidates: [(version: [Int], file: URL)] = []
-        let assets = sortedContents(of: root).filter { $0.pathExtension == "asset" }
-        for asset in assets {
-            let data = asset.appendingPathComponent("AssetData", isDirectory: true)
-            guard let props = readPlist(asset.appendingPathComponent("Info.plist"))?["MobileAssetProperties"]
-                    as? [String: Any],
-                  props["AssetSpecifier"] as? String == assetID,
-                  let fileName = props["FileName"] as? String,
-                  let file = contained(fileName, in: data)
-            else { continue }
-            let tuple = (props["AssetVersionInfo"] as? [String: Any])?["AssetVersionTuple"] as? String
-            candidates.append((tuple.map(parseVersion) ?? [], file))
-        }
-        // `assets` is sorted, so the stable sort keeps the lexically first path on a tie.
-        if let best = candidates.enumerated().max(by: { a, b in
-            a.element.version == b.element.version
-                ? a.offset > b.offset
-                : a.element.version.lexicographicallyPrecedes(b.element.version)
-        }) {
-            return best.element.file
-        }
-
-        for asset in assets {
-            let data = asset.appendingPathComponent("AssetData", isDirectory: true)
-            if let file = contained("\(assetID).heic", in: data) { return file }
+    /// The first valid `<assetID>.heic` in `downloads`, which are in precedence order; an
+    /// invalid copy (partial, unreadable, not HEIC, escaping its folder) falls through.
+    static func downloadedFile(
+        assetID: String, in downloads: [Download]
+    ) -> (source: SystemWallpaper.Source, file: URL)? {
+        for d in downloads {
+            if let file = downloadedFile(assetID: assetID, in: d.folder) { return (d.source, file) }
         }
         return nil
     }
 
-    /// `name` inside `dir`, only if it is a plain file name that exists and still resolves
-    /// beneath `dir` once symlinks are followed.
-    static func contained(_ name: String, in dir: URL) -> URL? {
-        guard !name.isEmpty, !name.contains("/"), !name.contains(".."), !name.hasPrefix(".")
-        else { return nil }
-        let file = dir.appendingPathComponent(name)
-        guard FileManager.default.fileExists(atPath: file.path) else { return nil }
-        let base = dir.resolvingSymlinksInPath().path
-        guard file.resolvingSymlinksInPath().path.hasPrefix(base + "/") else { return nil }
-        return file
+    /// `<assetID>.heic` in `folder` (macOS names downloads by `mobileAssetID`), if it is a
+    /// regular, complete HEIC that resolves directly inside `folder`. Never throws or traps.
+    static func downloadedFile(assetID: String, in folder: URL) -> URL? {
+        guard let file = contained("\(assetID).heic", in: folder),
+              isCompleteHEIC(file.resolved) else { return nil }
+        return file.url
     }
 
-    static func parseVersion(_ s: String) -> [Int] {
-        s.split(separator: ".").map { Int($0) ?? 0 }
+    static func downloadPath(assetID: String, in downloads: [Download]) -> URL? {
+        guard isPlainName(assetID),
+              let wallspan = downloads.first(where: { $0.source == .wallspan }) else { return nil }
+        return wallspan.folder.appendingPathComponent("\(assetID).heic")
+    }
+
+    static func isPlainName(_ name: String) -> Bool {
+        !name.isEmpty && !name.contains("/") && !name.contains("..") && !name.hasPrefix(".")
+            && !name.unicodeScalars.contains("\0")
+    }
+
+    /// `name` inside `dir`, only if it is a plain file name that exists and, once symlinks are
+    /// followed, sits directly in `dir` (itself possibly a symlink).
+    static func contained(_ name: String, in dir: URL) -> (url: URL, resolved: URL)? {
+        guard isPlainName(name) else { return nil }
+        let file = dir.appendingPathComponent(name)
+        guard let base = realPath(dir), let target = realPath(file),
+              target.deletingLastPathComponent().path == base.path else { return nil }
+        return (file, target)
+    }
+
+    private static func realPath(_ url: URL) -> URL? {
+        guard let p = realpath(url.path, nil) else { return nil }
+        defer { free(p) }
+        return URL(fileURLWithPath: String(cString: p))
+    }
+
+    /// Box framing only: `ftyp` first with a HEIF brand, boxes tiling the file to its last
+    /// byte, one `meta`, a non-empty `mdat`. Catches truncation, which ImageIO does not.
+    static func isCompleteHEIC(_ url: URL) -> Bool {
+        guard (try? url.resourceValues(forKeys: [.isRegularFileKey]))?.isRegularFile == true,
+              let handle = try? FileHandle(forReadingFrom: url) else { return false }
+        defer { try? handle.close() }
+        do {
+            let length = try handle.seekToEnd()
+            var offset: UInt64 = 0
+            var count = 0, metas = 0, mdats = 0
+            while offset < length {
+                count += 1
+                let remaining = length - offset
+                guard count <= maxBoxes, remaining >= 8 else { return false }
+                try handle.seek(toOffset: offset)
+                guard let head = try handle.read(upToCount: 16), head.count >= 8 else { return false }
+                let bytes = [UInt8](head)
+                var size = bigEndian(bytes, 0, 4)
+                var headerLength: UInt64 = 8
+                if size == 1 {
+                    guard bytes.count == 16 else { return false }
+                    size = bigEndian(bytes, 8, 8)
+                    headerLength = 16
+                }
+                guard size >= headerLength, size <= remaining else { return false }
+                let type = String(decoding: bytes[4..<8], as: UTF8.self)
+                guard count > 1 || type == "ftyp" else { return false }
+                switch type {
+                case "ftyp":
+                    guard count == 1, size <= 4096,
+                          try hasHEIFBrand(handle, at: offset + headerLength, end: offset + size)
+                    else { return false }
+                case "meta": metas += 1
+                case "mdat": if size > headerLength { mdats += 1 }
+                default: break
+                }
+                offset += size
+            }
+            return metas == 1 && mdats >= 1
+        } catch {
+            return false
+        }
+    }
+
+    private static let maxBoxes = 64
+    private static let heifBrands: Set<String> = ["heic", "heix", "mif1"]
+
+    private static func bigEndian(_ b: [UInt8], _ at: Int, _ n: Int) -> UInt64 {
+        b[at..<(at + n)].reduce(0) { $0 << 8 | UInt64($1) }
+    }
+
+    /// The major brand, then the compatible brands after the 4-byte minor version.
+    private static func hasHEIFBrand(_ handle: FileHandle, at start: UInt64, end: UInt64) throws -> Bool {
+        guard end - start >= 8 else { return false }
+        try handle.seek(toOffset: start)
+        guard let data = try handle.read(upToCount: Int(end - start)), UInt64(data.count) == end - start
+        else { return false }
+        let bytes = [UInt8](data)
+        var brands = [String(decoding: bytes[0..<4], as: UTF8.self)]
+        var i = 8
+        while i + 4 <= bytes.count {
+            brands.append(String(decoding: bytes[i..<(i + 4)], as: UTF8.self))
+            i += 4
+        }
+        return brands.contains(where: heifBrands.contains)
     }
 
     // MARK: - helpers
