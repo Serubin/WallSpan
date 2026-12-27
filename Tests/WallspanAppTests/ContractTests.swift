@@ -104,4 +104,46 @@ final class ContractTests: XCTestCase {
         XCTAssertTrue(a.sizeWasCorrected)
         XCTAssertFalse(layout.displays[1].sizeWasCorrected)
     }
+
+    // Captured from `wallspan system list --json` and trimmed; the home folder is anonymised.
+    private let systemListEnvelope = #"""
+    {"schema":1,"systemWallpapers":[
+      {"downloadPath":"/Users/me/Library/Application Support/wallspan/system-wallpapers/Big Sur.heic","kind":"dynamic","local":false,"name":"Big Sur","path":null,"source":null},
+      {"downloadPath":"/Users/me/Library/Application Support/wallspan/system-wallpapers/Big Sur Aerial.heic","kind":"static","local":false,"name":"Big Sur Aerial","path":null,"source":null},
+      {"downloadPath":null,"kind":"static","local":true,"name":"iMac Blue","path":"/System/Library/Desktop Pictures/iMac Blue.heic","source":"bundled"},
+      {"downloadPath":null,"kind":"dynamic","local":true,"name":"Sonoma","path":"/System/Library/Desktop Pictures/Sonoma.heic","source":"bundled"},
+      {"downloadPath":null,"kind":"video","local":true,"name":"Sonoma Graphic","path":"/System/Library/Desktop Pictures/.wallpapers/Sonoma/Sonoma Graphic Dark Landscape.mov","source":"bundled"}
+    ]}
+    """#
+
+    private func systemWallpapers(_ json: String) throws -> [Contract.SystemWallpaper] {
+        try XCTUnwrap(envelope([Contract.SystemWallpaper].self, key: "systemWallpapers", json).payload)
+    }
+
+    func testSystemWallpapersDecodeAFullEnvelope() throws {
+        let list = try systemWallpapers(systemListEnvelope)
+        XCTAssertEqual(list.map(\.name),
+                       ["Big Sur", "Big Sur Aerial", "iMac Blue", "Sonoma", "Sonoma Graphic"])
+        XCTAssertEqual(Set(list.map(\.kind)), ["dynamic", "static", "video"])
+        XCTAssertFalse(list[0].local)
+        XCTAssertNil(list[0].path)
+        XCTAssertNil(list[0].source)
+        XCTAssertNotNil(list[0].downloadPath)
+        XCTAssertTrue(list[3].local)
+        XCTAssertEqual(list[3].source, "bundled")
+        XCTAssertNil(list[3].downloadPath)
+    }
+
+    func testSystemWallpaperToleratesMissingKeysAndAnUnknownKind() throws {
+        let list = try systemWallpapers(
+            #"{"schema":1,"systemWallpapers":[{"name":"X"},{"name":"Y","kind":"hologram","local":true}]}"#)
+        XCTAssertEqual(list[0].kind, "")
+        XCTAssertFalse(list[0].local)
+        XCTAssertNil(list[0].path)
+        XCTAssertEqual(list[1].kind, "hologram")
+    }
+
+    func testSystemWallpapersDecodeAnEmptyArray() throws {
+        XCTAssertEqual(try systemWallpapers(#"{"schema":1,"systemWallpapers":[]}"#), [])
+    }
 }

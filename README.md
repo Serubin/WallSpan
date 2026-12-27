@@ -69,6 +69,23 @@ across reboots.
 across logins. **Open Wallspan at Login** is separate and only brings the menu bar item
 back.
 
+### Built-in wallpapers
+
+**Built-in Wallpapers** (under **Change Every**) lists the wallpapers macOS ships with,
+Dynamic ones first and Still ones after. Pick one and Wallspan spans it across your
+displays, as `wallspan apply --system` does. A dynamic one is rendered as a dynamic
+wallpaper, which can take several seconds per display.
+
+- Greyed-out entries are not downloaded yet. Pick each one once in System Settings >
+  Wallpaper (**Open Wallpaper Settings…** is in the submenu) and it becomes clickable.
+- Picking one while cycling is on turns cycling off, after you confirm. Your folder and
+  interval are kept, and **Enable Cycling** turns it back on. Pausing would not hold: the
+  cycler puts its own image back when displays change, even while paused.
+- If a `wallspan cycle` is running in a terminal, the entries are greyed out. Stop it
+  there first, as for **Enable Cycling**.
+- The list needs a `wallspan` that has the `system` command. With an older one the
+  submenu is hidden.
+
 ## Calibrating your displays
 
 macOS places displays edge to edge, with no way to describe the bezels between them, so a

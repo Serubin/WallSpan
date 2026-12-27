@@ -171,4 +171,15 @@ struct CLIRunner {
     func layout() throws -> Contract.Layout {
         try json(Contract.Layout.self, key: "layout", ["info"], timeout: 10)
     }
+
+    func systemWallpapers() throws -> [Contract.SystemWallpaper] {
+        try json([Contract.SystemWallpaper].self, key: "systemWallpapers", ["system", "list"],
+                 timeout: 10)
+    }
+
+    /// `--system=<name>`, one argv element: a name starting with `--` is not read as a flag.
+    /// The long timeout is a dynamic render, 5 to 15 s per 6K display.
+    func applySystem(_ name: String) throws {
+        try run(["apply", "--system=\(name)"], timeout: 180)
+    }
 }
