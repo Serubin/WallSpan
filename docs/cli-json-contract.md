@@ -56,6 +56,10 @@ worth hearing from. `commit` is empty for a local build.
 
 Dates are ISO-8601 strings, not Foundation reference-date numbers.
 
+`status`, `config` and `agent` carry every key they document, with `null` for no value; a
+front-end can rely on key presence. A CLI older than this left the nullable keys out, so a
+caller that must also read one of those treats a missing key and `null` alike.
+
 ### When the integer moves
 
 A bump is rare and deliberate, and both sides have a job.
@@ -100,7 +104,7 @@ a feature arrived.
 | `system list --json` | `systemWallpapers` | The macOS wallpapers on this Mac. See below. |
 | `folder list --json` | `folder` | The images in the configured folder. See below. |
 | `restore --json` | `restored` | Plus `skipped`, for saved displays not attached now. |
-| `agent status\|install\|uninstall --json` | `agent` | `program` is the binary the plist launches. |
+| `agent status\|install\|uninstall --json` | `agent` | `program` is the binary the plist launches; `program` and `pid` are `null` with no plist or no running process. |
 
 `cycle`, `preview`, `selftest` and `verify-mapping` reject `--json`: either they are a
 foreground log, or their result is a human judgement rather than an object worth pinning

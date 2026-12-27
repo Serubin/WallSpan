@@ -202,15 +202,15 @@ extension Contract {
             configPath = ConfigStore.url.path
         }
 
-        // Synthesized encoding drops nil values; the new nullable field is an explicit null.
+        // Synthesized encoding drops nil values; every key here is always present.
         public func encode(to encoder: Encoder) throws {
             var c = encoder.container(keyedBy: CodingKeys.self)
-            try c.encodeIfPresent(playlistDirectory, forKey: .playlistDirectory)
+            try c.encode(playlistDirectory, forKey: .playlistDirectory)
             try c.encode(intervalSeconds, forKey: .intervalSeconds)
             try c.encode(shuffle, forKey: .shuffle)
             try c.encode(recursive, forKey: .recursive)
             try c.encode(paused, forKey: .paused)
-            try c.encodeIfPresent(imageCount, forKey: .imageCount)
+            try c.encode(imageCount, forKey: .imageCount)
             try c.encode(configPath, forKey: .configPath)
             try c.encode(source, forKey: .source)
             try c.encode(selectionCount, forKey: .selectionCount)
@@ -285,21 +285,21 @@ extension Contract {
             deferredSince = running ? status.deferredSince : nil
         }
 
-        // Synthesized encoding drops nil values; the new nullable field is an explicit null.
+        // Synthesized encoding drops nil values; every key here is always present.
         public func encode(to encoder: Encoder) throws {
             var c = encoder.container(keyedBy: CodingKeys.self)
             try c.encode(running, forKey: .running)
-            try c.encodeIfPresent(pid, forKey: .pid)
+            try c.encode(pid, forKey: .pid)
             try c.encode(paused, forKey: .paused)
             try c.encode(intervalSeconds, forKey: .intervalSeconds)
-            try c.encodeIfPresent(playlistDirectory, forKey: .playlistDirectory)
-            try c.encodeIfPresent(imageCount, forKey: .imageCount)
-            try c.encodeIfPresent(currentImage, forKey: .currentImage)
-            try c.encodeIfPresent(appliedAt, forKey: .appliedAt)
-            try c.encodeIfPresent(nextAt, forKey: .nextAt)
-            try c.encodeIfPresent(position, forKey: .position)
-            try c.encodeIfPresent(lastError, forKey: .lastError)
-            try c.encodeIfPresent(deferredSince, forKey: .deferredSince)
+            try c.encode(playlistDirectory, forKey: .playlistDirectory)
+            try c.encode(imageCount, forKey: .imageCount)
+            try c.encode(currentImage, forKey: .currentImage)
+            try c.encode(appliedAt, forKey: .appliedAt)
+            try c.encode(nextAt, forKey: .nextAt)
+            try c.encode(position, forKey: .position)
+            try c.encode(lastError, forKey: .lastError)
+            try c.encode(deferredSince, forKey: .deferredSince)
             try c.encode(source, forKey: .source)
             try c.encode(selectionCount, forKey: .selectionCount)
             try c.encode(selectionError, forKey: .selectionError)
@@ -438,17 +438,43 @@ extension Contract {
 
         public init(label: String) {
             let plist = AgentInstaller.plistURL(label: label)
-            self.label = label
-            plistPath = plist.path
-            plistExists = FileManager.default.fileExists(atPath: plist.path)
-            loaded = AgentInstaller.isLoaded(label: label)
-            pid = AgentInstaller.pid(label: label)
-            logPath = AgentInstaller.logURL.path
             let installed = AgentInstaller.installedProgram(label: label)
-            program = installed?.path
-            programExists = installed.map {
-                FileManager.default.isExecutableFile(atPath: $0.path)
-            } ?? false
+            self.init(
+                label: label, plistPath: plist.path,
+                plistExists: FileManager.default.fileExists(atPath: plist.path),
+                loaded: AgentInstaller.isLoaded(label: label),
+                pid: AgentInstaller.pid(label: label),
+                logPath: AgentInstaller.logURL.path, program: installed?.path,
+                programExists: installed.map {
+                    FileManager.default.isExecutableFile(atPath: $0.path)
+                } ?? false)
+        }
+
+        init(
+            label: String, plistPath: String, plistExists: Bool, loaded: Bool, pid: Int?,
+            logPath: String, program: String?, programExists: Bool
+        ) {
+            self.label = label
+            self.plistPath = plistPath
+            self.plistExists = plistExists
+            self.loaded = loaded
+            self.pid = pid
+            self.logPath = logPath
+            self.program = program
+            self.programExists = programExists
+        }
+
+        // Synthesized encoding drops nil values; every key here is always present.
+        public func encode(to encoder: Encoder) throws {
+            var c = encoder.container(keyedBy: CodingKeys.self)
+            try c.encode(label, forKey: .label)
+            try c.encode(plistPath, forKey: .plistPath)
+            try c.encode(plistExists, forKey: .plistExists)
+            try c.encode(loaded, forKey: .loaded)
+            try c.encode(pid, forKey: .pid)
+            try c.encode(logPath, forKey: .logPath)
+            try c.encode(program, forKey: .program)
+            try c.encode(programExists, forKey: .programExists)
         }
     }
 

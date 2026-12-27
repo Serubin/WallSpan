@@ -116,6 +116,14 @@ expect_envelope sets      layout list
 expect_envelope config    config show
 expect_envelope agent     agent status
 expect_envelope status    status
+# Nullable keys are checked for presence, not value: `agent status` asks the real launchctl.
+expect_fields config "config show" playlistDirectory intervalSeconds shuffle recursive paused \
+    imageCount configPath source selectionCount selectionError
+expect_fields status "status" running pid paused intervalSeconds playlistDirectory imageCount \
+    currentImage appliedAt nextAt position lastError deferredSince source selectionCount \
+    selectionError skipped
+expect_fields agent "agent status" label plistPath plistExists loaded pid logPath program \
+    programExists
 expect_envelope selection select show
 expect_fields selection "select show" active selectionPath entries
 expect_envelope arrange   layout arrange --dry-run
