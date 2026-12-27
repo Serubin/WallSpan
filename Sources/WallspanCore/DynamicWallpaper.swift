@@ -19,8 +19,9 @@ public enum WallpaperError: Error, CustomStringConvertible {
         case .renderFailed(let why): return why
         case .cancelled: return "render cancelled"
         case .notDownloaded(let name):
-            return "\"\(name)\" is not downloaded. Pick it once in System Settings > Wallpaper "
-                + "so macOS fetches it, then run this again. the wallspan CLI never downloads anything."
+            return "\"\(name)\" is not downloaded. Download it from Built-in Wallpapers in the "
+                + "Wallspan menu bar app, or pick it once in System Settings > Wallpaper, then "
+                + "run this again. The wallspan CLI never downloads anything."
         case .notFound(let name):
             return "no macOS wallpaper named \"\(name)\". `wallspan system list` shows the names."
         case .ambiguous(let name, let candidates):

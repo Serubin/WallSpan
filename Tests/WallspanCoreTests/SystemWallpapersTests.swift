@@ -129,6 +129,7 @@ final class SystemWallpapersTests: XCTestCase {
             for: "Big Sur", desktopPictures: pictures, downloads: downloads)) {
             guard case WallpaperError.notDownloaded = $0 else { return XCTFail("\($0)") }
             XCTAssertTrue("\($0)".contains("System Settings"))
+            XCTAssertTrue("\($0)".contains("Wallspan menu bar app"))
         }
         try FileManager.default.createDirectory(at: wallspan, withIntermediateDirectories: true)
         XCTAssertNil(found())
@@ -348,6 +349,7 @@ final class SystemWallpapersTests: XCTestCase {
             XCTAssertTrue(text.contains("Big Sur Graphic"))
             XCTAssertTrue(text.contains("--system"))
             XCTAssertTrue(text.contains("System Settings"))
+            XCTAssertTrue(text.contains("Wallspan menu bar app"))
         }
     }
 

@@ -10,9 +10,14 @@
 A replacement for aging paid alternatives for applying multi monitor spanning wallpapers.
 
 A menu bar app, and the command line tool underneath it. macOS 14 or later. No
-dependencies, no subscription. The CLI never touches the network. The app only does so to
-[check for updates](#checking-for-updates) when you ask or turn that on, and to send a
-[daily usage ping](#daily-usage-ping), which is on by default and has an off switch.
+dependencies, no subscription. The CLI never touches the network. The app only does so in
+three cases: to [check for updates](#checking-for-updates) when you ask or turn that on; to
+send a [daily usage ping](#daily-usage-ping), which is on by default and has an off switch;
+and, when you click a not-downloaded built-in wallpaper and confirm, an https GET to
+`updates.cdn-apple.com` for that wallpaper, plus any redirect that stays on that host
+([details](#downloading-built-in-wallpapers)). The app adds the headers `User-Agent: Wallspan`,
+`Accept-Language: en` and `Accept-Encoding: identity`, and no identifiers or cookies; the
+system's networking adds its own standard headers, such as `Host`.
 
 ## What it does
 
@@ -76,7 +81,14 @@ Dynamic ones first and Still ones after. Pick one and Wallspan spans it across y
 displays, as `wallspan apply --system` does. A dynamic one is rendered as a dynamic
 wallpaper, which can take several seconds per display.
 
-- Greyed-out entries are not downloaded yet. Pick each one once in System Settings >
+- An entry that is not downloaded yet, and that Apple's catalogue lists, is clickable.
+  Clicking it asks first ("About N MB from Apple"), then downloads it with progress shown
+  in the submenu and **Cancel Download** below it. A download does not apply itself: when
+  it finishes the entry is an ordinary one, and you click it again to apply it. One
+  download runs at a time. See [Downloading built-in
+  wallpapers](#downloading-built-in-wallpapers).
+- Greyed-out entries are not downloaded and cannot be offered, because Apple's catalogue is
+  missing on this Mac or does not list them. Pick each one once in System Settings >
   Wallpaper (**Open Wallpaper Settings…** is in the submenu) and it becomes clickable.
 - Picking one while cycling is on turns cycling off, after you confirm. Your folder and
   interval are kept, and **Enable Cycling** turns it back on. Pausing would not hold: the
@@ -176,16 +188,57 @@ is; later ones come from the cache.
 spans one by name (case-insensitive). Most are not on disk until they are downloaded. wallspan
 looks for `<name>.heic` (the `mobileAssetID` in the wallpaper's `.madesktop`) in two folders:
 
-- `~/Library/Application Support/wallspan/system-wallpapers/`, which the Wallspan app downloads
-  into; wallspan's CLI only reads it.
+- `~/Library/Application Support/wallspan/system-wallpapers/`, where the Wallspan app saves
+  the wallpapers it downloads. The CLI only reads it.
 - `~/Library/Application Support/com.apple.mobileAssetDesktop/`, where macOS puts a wallpaper
-  after you pick it once in System Settings > Wallpaper. It does not exist until then.
+  after you pick it once in System Settings > Wallpaper. It does not exist until then, and
+  macOS may clear it.
 
 When both hold a usable copy, the wallspan folder wins: the app checked that copy, and macOS
 may remove or rewrite its own. A file that is partial, unreadable, not a HEIC, or a link
 leading out of its folder never counts; the other folder is tried, and with neither the
 wallpaper is "not downloaded", which `apply --system` says. The CLI never touches the
 network. Video wallpapers, such as Sonoma Graphic, are not supported.
+
+#### Downloading built-in wallpapers
+
+Only the menu bar app downloads; the CLI stays offline, and for a terminal the way to get
+a wallpaper is still System Settings > Wallpaper.
+
+- **When it uses the network.** Only after you click a not-downloaded wallpaper in
+  **Built-in Wallpapers** and confirm. An https GET goes to `updates.cdn-apple.com`, for
+  the URL in Apple's own catalogue. A redirect that stays on that host over https is
+  followed, and so makes a further GET; a redirect anywhere else, or to http, is refused.
+  The app sets `User-Agent: Wallspan`, `Accept-Language: en` and `Accept-Encoding:
+  identity`, sends no identifiers or cookies, and the system's networking adds its own
+  standard headers, such as `Host`. Apple's CDN sees your IP address and which wallpaper
+  you fetched.
+- **The catalogue.** `/System/Library/AssetsV2/com_apple_MobileAsset_DesktopPicture/com_apple_MobileAsset_DesktopPicture.xml`
+  lists each wallpaper's URL, size and SHA-1. Some Macs do not have it. Without it, or for
+  a wallpaper it does not list, the app offers no download and points to System Settings.
+- **Where it goes.** `~/Library/Application Support/wallspan/system-wallpapers/<name>.heic`.
+  macOS never clears this folder, so a download stays when macOS clears its own. The app
+  writes a hidden temporary file there and renames it into place only once every check
+  has passed; a cancelled or failed download leaves nothing behind, and leftovers from a
+  crash are removed at the next launch.
+- **Removing downloads.** `rm "$HOME/Library/Application Support/wallspan/system-wallpapers/<name>.heic"`
+  removes one, or remove the whole `system-wallpapers` folder. wallspan then uses macOS's
+  own copy if there is one.
+- **What is checked.** The size and SHA-1 must match the catalogue, which sits in a
+  system-protected folder that a process running as you cannot change. The zip must hold
+  exactly Apple's five entries; only the one HEIC is unpacked, by a name the app chose and
+  never one from the archive, and it must be the size and CRC the zip declares. The result
+  must be a complete HEIC that ImageIO reads as one.
+- **What this protects against.** Someone on the network without a trusted certificate;
+  someone with one, or a CDN or cache serving a wrong, stale or truncated file; a hostile
+  archive trying to write elsewhere or to expand without limit; and a non-image or partial
+  file reaching the CLI.
+- **What it does not protect against.** Apple publishing a bad file and catalogue entry;
+  root, or a Mac with SIP off, rewriting the catalogue; SHA-1 being weaker than SHA-256 (a
+  forgery would need a second preimage of a hash Apple already published, which is not
+  practical today, so the host, size, layout and HEIC checks matter too); a malicious HEIC
+  that matches Apple's hash and exploits the image decoder; and a process running as you
+  replacing files in the folder after the install, which is true of any file of yours.
 
 The wallpaper store is not edited: wallspan sets the per-display HEIC through the same
 call it uses for a PNG.
