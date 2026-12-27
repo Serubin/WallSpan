@@ -186,11 +186,12 @@ public enum WallpaperApplier {
 
     /// The dynamic counterpart: `render` writes one display's HEIC to the URL it is given.
     public static func materializeDynamic(
-        source: URL, layout: PhysicalLayout,
+        source: URL, layout: PhysicalLayout, cancellation: RenderCancellation? = nil,
         render: ((display: DisplayInfo, placement: Placement), URL) throws -> Void
     ) throws -> [ApplyResult] {
         try materialize(source: source, layout: layout, kind: .heic) { dir in
             try layout.entries.map { entry in
+                try cancellation?.check()
                 let url = screenFile(in: dir, uuid: entry.placement.uuid, kind: .heic)
                 try render(entry, url)
                 return ApplyResult(display: entry.display, url: url, cached: false)
@@ -228,6 +229,22 @@ public enum WallpaperApplier {
         touch(dir)
         prune()
         return results
+    }
+
+    /// The render set already on disk for `source` at `layout`, or nil. Checks existence only
+    /// and never renders, creates or touches anything.
+    public static func cachedResults(
+        source: URL, layout: PhysicalLayout, kind: OutputKind = .png,
+        renderDirectory: URL = StateStore.renderDirectory
+    ) -> [ApplyResult]? {
+        let dir = renderDirectory.appendingPathComponent(
+            renderKey(source: source, layout: layout, kind: kind), isDirectory: true)
+        let files = layout.entries.map { screenFile(in: dir, uuid: $0.placement.uuid, kind: kind) }
+        guard !files.isEmpty, files.allSatisfy({ FileManager.default.fileExists(atPath: $0.path) })
+        else { return nil }
+        return zip(layout.entries.map(\.display), files).map {
+            ApplyResult(display: $0, url: $1, cached: true)
+        }
     }
 
     /// Per-display file name, keyed by UUID: the render key hashes the UUID-based physical

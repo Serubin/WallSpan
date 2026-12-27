@@ -146,7 +146,8 @@ extension DynamicWallpaper {
     public static func renderInChild(
         source: URL, info: Info, layout: PhysicalLayout,
         entry: (display: DisplayInfo, placement: Placement),
-        covering target: CGSize, to dest: URL, timeout: TimeInterval = 300
+        covering target: CGSize, to dest: URL, timeout: TimeInterval = 300,
+        cancellation: RenderCancellation? = nil
     ) throws -> DynamicRenderReport {
         guard let exe = Bundle.main.executableURL?.resolvingSymlinksInPath() else {
             throw WallpaperError.renderFailed("cannot locate the wallspan executable")
@@ -154,13 +155,17 @@ extension DynamicWallpaper {
         let job = try DynamicRenderJob(
             source: source, info: info, layout: layout, displayUUID: entry.placement.uuid,
             decodeTarget: target, destination: dest)
-        return try runChild(exe, input: JSONEncoder().encode(job), dest: dest, timeout: timeout)
+        return try runChild(
+            exe, input: JSONEncoder().encode(job), dest: dest, timeout: timeout,
+            cancellation: cancellation)
     }
 
     /// Runs one render child on `input`; every way it can fail becomes a `WallpaperError`.
     static func runChild(
-        _ exe: URL, input: Data, dest: URL, timeout: TimeInterval
+        _ exe: URL, input: Data, dest: URL, timeout: TimeInterval,
+        cancellation: RenderCancellation? = nil
     ) throws -> DynamicRenderReport {
+        try cancellation?.check()
         let process = Process()
         process.executableURL = exe
         process.arguments = ["_render-dynamic"]
@@ -170,7 +175,12 @@ extension DynamicWallpaper {
         process.standardError = stderr
         let exited = DispatchSemaphore(value: 0)
         process.terminationHandler = { _ in exited.signal() }
-        try process.run()
+        if let cancellation {
+            guard try cancellation.launch(process) else { throw WallpaperError.cancelled }
+        } else {
+            try process.run()
+        }
+        defer { cancellation?.release(process) }
 
         var out = Data(), err = Data()
         let readers = DispatchGroup()
@@ -187,13 +197,23 @@ extension DynamicWallpaper {
         try? stdin.fileHandleForWriting.write(contentsOf: input)
         try? stdin.fileHandleForWriting.close()
 
+        // Polled in short slices so a cancel starts the SIGKILL grace at once, not after `timeout`.
         var timedOut = false
-        if exited.wait(timeout: .now() + timeout) == .timedOut {
-            timedOut = true
-            process.terminate()
-            if exited.wait(timeout: .now() + 5) == .timedOut {
-                kill(process.processIdentifier, SIGKILL)
-                exited.wait()
+        var killAt: Date?
+        let deadline = Date().addingTimeInterval(timeout)
+        while exited.wait(timeout: .now() + 0.05) == .timedOut {
+            let now = Date()
+            if !timedOut, now >= deadline {
+                timedOut = true
+                process.terminate()
+            }
+            if killAt == nil {
+                if let at = cancellation?.cancelledAt { killAt = at.addingTimeInterval(5) }
+                else if timedOut { killAt = now.addingTimeInterval(5) }
+            }
+            if let k = killAt, now >= k {
+                if process.isRunning { kill(process.processIdentifier, SIGKILL) }
+                killAt = .distantFuture
             }
         }
         readers.wait()
@@ -204,6 +224,7 @@ extension DynamicWallpaper {
         if !timedOut, process.terminationStatus == 0, let report, report.error == nil { return report }
 
         sweepTemporaries(beside: dest)
+        try cancellation?.check()
         if timedOut {
             throw WallpaperError.renderFailed("render of \(dest.lastPathComponent) timed out after \(Int(timeout)) s")
         }
@@ -226,5 +247,64 @@ extension DynamicWallpaper {
         where f.hasPrefix("." + dest.lastPathComponent) {
             try? FileManager.default.removeItem(at: dir.appendingPathComponent(f))
         }
+    }
+}
+
+/// Cancels one render: a flag the render polls, and the child it is waiting on.
+public final class RenderCancellation {
+    private let lock = NSLock()
+    private var cancelTime: Date?
+    private var child: Process?
+
+    /// Every live render child in the process, so SIGINT can reach one whose request was
+    /// already superseded. Guarded by `launchLock`, which `launch` also holds while spawning.
+    private static let launchLock = NSLock()
+    private static var live: [Process] = []
+
+    public init() {}
+
+    public var isCancelled: Bool { cancelledAt != nil }
+
+    var cancelledAt: Date? {
+        lock.lock(); defer { lock.unlock() }
+        return cancelTime
+    }
+
+    /// Sets the flag and sends SIGTERM to the child. Never waits; the SIGKILL grace is
+    /// run by `runChild` on the render queue.
+    public func cancel() {
+        lock.lock(); defer { lock.unlock() }
+        guard cancelTime == nil else { return }
+        cancelTime = Date()
+        if let child, child.isRunning { kill(child.processIdentifier, SIGTERM) }
+    }
+
+    public func check() throws {
+        if isCancelled { throw WallpaperError.cancelled }
+    }
+
+    /// Starts `process` unless cancelled; false means it was not started. Start and
+    /// registration are one step against `killAllChildren`, so a child cannot slip past it.
+    func launch(_ process: Process) throws -> Bool {
+        RenderCancellation.launchLock.lock(); defer { RenderCancellation.launchLock.unlock() }
+        lock.lock(); defer { lock.unlock() }
+        guard cancelTime == nil else { return false }
+        try process.run()
+        child = process
+        RenderCancellation.live.append(process)
+        return true
+    }
+
+    func release(_ process: Process) {
+        RenderCancellation.launchLock.lock(); defer { RenderCancellation.launchLock.unlock() }
+        lock.lock(); defer { lock.unlock() }
+        child = nil
+        RenderCancellation.live.removeAll { $0 === process }
+    }
+
+    /// SIGKILLs every render child still running, for the SIGINT handler.
+    public static func killAllChildren() {
+        launchLock.lock(); defer { launchLock.unlock() }
+        for p in live where p.isRunning { kill(p.processIdentifier, SIGKILL) }
     }
 }
