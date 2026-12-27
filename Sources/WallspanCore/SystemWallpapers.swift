@@ -144,7 +144,12 @@ public enum SystemWallpapers {
     public static func resolve(
         _ name: String, desktopPictures: URL = desktopPictures, downloads: [Download] = Download.defaults
     ) throws -> SystemWallpaper {
-        let all = catalogue(desktopPictures: desktopPictures, downloads: downloads)
+        try resolve(name, in: catalogue(desktopPictures: desktopPictures, downloads: downloads))
+    }
+
+    /// `resolve` against a catalogue already in hand, so a caller resolving several names
+    /// scans the disk once.
+    public static func resolve(_ name: String, in all: [SystemWallpaper]) throws -> SystemWallpaper {
         var matches = all.filter { $0.name == name }
         if matches.isEmpty {
             matches = all.filter { $0.name.caseInsensitiveCompare(name) == .orderedSame }

@@ -140,6 +140,8 @@ wallspan apply img.jpg                         # span it across every display
 wallspan system list                           # macOS's own wallpapers on this Mac
 wallspan apply --system "Sonoma"               # span one of them
 wallspan cycle ~/Pictures/Backgrounds --interval 15m
+wallspan select set system:Sonoma ~/Pictures/a.jpg  # cycle a chosen list instead of the folder
+wallspan select folder                         # back to the whole folder
 wallspan restore                               # back to your wallpaper from before wallspan
 
 wallspan status                                # what is on screen, and what is next
@@ -147,6 +149,25 @@ wallspan next
 wallspan pause
 wallspan resume
 ```
+
+### A chosen list
+
+`wallspan select set <entry>...` makes the cycler run exactly the wallpapers you name. An
+entry is `system:<name>` for a macOS wallpaper (`wallspan system list` has the names) or a
+path to an image, and the two mix. A file whose name starts with `system:` is written
+`./system:...`. Video wallpapers are refused.
+
+- One entry stays up. It is applied to a desktop (Space) that does not have it yet when you
+  switch there, and again after a display change; the interval tick renders and sets nothing.
+- Two or more rotate on the interval, in your order, or shuffled with `config set --shuffle`.
+  Dynamic built-ins stay dynamic.
+- A running cycler notices a changed list within about five seconds. An entry that is missing,
+  or a built-in not downloaded yet, is skipped and reported by `status`, and stays in the list.
+- `wallspan select folder` returns to cycling the folder, with its directory, interval and
+  shuffle as you left them. The list is kept for next time.
+
+The list is stored in `selection.json`, beside `config.json`. A wallspan older than this
+ignores it and cycles the folder, so the app's own Pause button cannot wipe your choice.
 
 ### Dynamic wallpapers
 

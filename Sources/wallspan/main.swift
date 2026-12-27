@@ -128,6 +128,10 @@ func errorCode(for error: Error) -> JSONOutput.ErrorCode {
         return .internalError
     case is InstanceLock.LockError:
         return .alreadyRunning
+    case let e as SelectionError:
+        return e.code
+    case is SelectionStore.Unreadable:
+        return .selectionUnreadable
     case let e as DescriptorError:
         return errorCode(for: e.underlying)
     case let e as WallpaperError:
@@ -393,7 +397,7 @@ func cmdInfo() throws {
 let subcommands = [
     "info", "apply", "preview", "cycle", "verify-mapping", "selftest",
     "layout", "calibrate", "config", "agent", "restore", "status", "next",
-    "pause", "resume", "version", "help", "system",
+    "pause", "resume", "version", "help", "system", "select",
 ]
 
 func cmdVersion() {
@@ -457,6 +461,54 @@ func cmdSystem() throws {
             ?? "  (not downloaded: pick it once in System Settings > Wallpaper)"
         print("\(w.name.padding(toLength: width, withPad: " ", startingAt: 0))  "
               + "\(w.kind.rawValue.padding(toLength: 7, withPad: " ", startingAt: 0))\(tail)")
+    }
+}
+
+// MARK: - select
+
+func printSelection(_ selection: Selection) {
+    let report = Contract.SelectionReport(selection)
+    print(selection.isInUse
+          ? "chosen list: active, the cycler runs these \(report.entries.count) wallpaper(s)"
+          : "chosen list: off, the cycler runs the folder  (`wallspan select set` turns it on)")
+    for (i, e) in report.entries.enumerated() {
+        let what = e.kind.map { "\($0):\(e.name ?? e.path ?? "")" } ?? "unrecognised entry"
+        let detail = e.problem.map { "not usable: \($0)" }
+            ?? [e.wallpaperKind, e.resolvedPath.map { "-> \($0)" }].compactMap { $0 }.joined(separator: " ")
+        print("  \(i + 1). \(what)  \(detail)")
+    }
+}
+
+func cmdSelect() throws {
+    let sub = args.positionals.first ?? "show"
+    func loaded() throws -> Selection { try SelectionStore.load().get() }
+    switch sub {
+    case "set":
+        let entries = try SelectionBuilder.entries(from: Array(args.positionals.dropFirst()))
+        // An unreadable file is replaced: `set` is the explicit recovery from one.
+        var selection = (try? loaded()) ?? Selection()
+        selection.entries = entries
+        selection.active = true
+        try SelectionStore.save(selection)
+        if jsonMode { emit(Contract.SelectionReport(selection), as: "selection") }
+        printSelection(selection)
+        print(InstanceLock.holder() != nil
+              ? "the running cycler picks this up within 5s"
+              : "nothing is cycling right now; `wallspan agent install` runs it in the background")
+
+    case "show":
+        let selection = try loaded()
+        if jsonMode { emit(Contract.SelectionReport(selection), as: "selection") }
+        printSelection(selection)
+
+    case "folder":
+        let selection = try loaded().returningToFolder(config: ConfigStore.load())
+        try SelectionStore.save(selection)
+        if jsonMode { emit(Contract.SelectionReport(selection), as: "selection") }
+        printSelection(selection)
+
+    default:
+        fail("unknown: wallspan select \(sub)  (set | show | folder)")
     }
 }
 
@@ -850,6 +902,18 @@ enum ApplyOrigin {
 final class Cycler {
     var playlist: Playlist?
     var current: URL?
+    /// The chosen-list entry `current` came from; nil for a folder image.
+    var currentKey: String?
+    /// The entry an advance in flight was picked from, recorded once its render lands.
+    var pendingKey: String?
+    var source: CycleSource = .folder
+    var selectionWalk: SelectionWalk?
+    var selectionMTime: Date?
+    var selectionError: String?
+    var skipped: [CycleStatus.Skipped] = []
+    /// The last advance or hold check found nothing usable, so the watch looks again.
+    var awaitingUsable = false
+    let resolver = SelectionResolver()
     var layout: PhysicalLayout
     var config: CycleConfig
     let overrides: CycleOverrides
@@ -923,6 +987,13 @@ final class Cycler {
                 self.configMTime = m
                 self.reloadConfigIfChanged()
             }
+            let sel = modified(SelectionStore.url)
+            if sel != self.selectionMTime {
+                self.selectionMTime = sel
+                self.reloadSelection(immediate: true)
+            } else {
+                self.pollForEntry()
+            }
             // Calibration edits the layout without reconfiguring a display, so nothing else
             // tells a running cycle the desktop is now drawn for the wrong one.
             let l = modified(PhysicalLayoutStore.configURL)
@@ -949,6 +1020,7 @@ final class Cycler {
             if fresh.paused, case .advance(_, true)? = pendingOrigin {
                 // The entry was never shown, so resume starts with it.
                 if let img = pendingImage { playlist?.unconsume(img) }
+                if let key = pendingKey { selectionWalk?.unconsume(key) }
                 cancelRender("paused")
             }
             // Resuming waits for the next tick otherwise, which on an hourly interval means
@@ -964,7 +1036,8 @@ final class Cycler {
                 DispatchQueue.main.async(execute: work)
             }
         }
-        if fresh.playlistDirectory != oldDir || fresh.shuffle != oldShuffle
+        if fresh.shuffle != oldShuffle { selectionWalk = nil }
+        if source == .folder, fresh.playlistDirectory != oldDir || fresh.shuffle != oldShuffle
             || fresh.recursive != oldRecursive, pendingOrigin?.isAdvance == true {
             cancelRender("playlist changed")
         }
@@ -981,6 +1054,225 @@ final class Cycler {
         }
     }
 
+    // MARK: chosen list
+
+    func refreshSelectionIfModified() {
+        let m = (try? FileManager.default.attributesOfItem(
+            atPath: SelectionStore.url.path)[.modificationDate]) as? Date
+        guard m != selectionMTime else { return }
+        selectionMTime = m
+        reloadSelection(immediate: false)
+    }
+
+    /// Re-reads `selection.json`. `immediate` is the watch's: a change that leaves nothing
+    /// from the list on screen applies now instead of waiting out the interval.
+    func reloadSelection(immediate: Bool) {
+        let old = source
+        let (new, error) = CycleSource.choose(
+            SelectionStore.load(), forceFolder: overrides.playlistDirectory != nil, previous: old)
+        let errorChanged = error != selectionError
+        selectionError = error
+        if let error, errorChanged {
+            print("[\(timestamp())] \(error); keeping the \(old.isSelection ? "chosen list" : "folder")")
+            var status = StatusStore.load()
+            status.lastError = error
+            StatusStore.save(status)
+        } else if error == nil, errorChanged {
+            var status = StatusStore.load()
+            if status.lastError?.hasPrefix("selection.json could not be read") == true {
+                status.lastError = nil
+                StatusStore.save(status)
+            }
+        }
+        guard new != old else { publishSource(); return }
+        source = new
+        print("[\(timestamp())] selection changed: "
+              + (new.isSelection ? "\(new.entries.count) chosen wallpaper(s)" : "cycling the folder"))
+
+        if pendingOrigin?.isAdvance == true,
+           old.isSelection != new.isSelection || !(pendingKey.map { new.keys.contains($0) } ?? false) {
+            cancelRender("selection changed")
+        }
+        if new.isSelection {
+            if selectionWalk == nil {
+                selectionWalk = SelectionWalk(
+                    keys: new.keys, shuffled: config.shuffle, resuming: StateStore.load())
+            } else {
+                selectionWalk!.reconcile(keys: new.keys, currentKey: pendingKey ?? currentKey)
+            }
+            persistWalk()
+        } else {
+            selectionWalk = nil
+            clearSkipped()
+            awaitingUsable = false
+        }
+        publishSource()
+        switch SelectionPlan.changeAction(old: old, new: new, currentKey: currentKey) {
+        case .applyNow:
+            guard immediate else { return }
+            print("[\(timestamp())] selection changed: applying now")
+            retryWork?.cancel()
+            retryWork = nil
+            retryDelay = 15
+            advanceNow()
+        case .reconcile:
+            // Leaving a hold starts the interval clock, or `nextAt` would count from a stale apply.
+            if old.holdsOne, !new.holdsOne { scheduleTimer() }
+        }
+    }
+
+    func persistWalk() {
+        guard let walk = selectionWalk else { return }
+        var state = StateStore.load()
+        walk.persist(into: &state)
+        try? StateStore.save(state)
+    }
+
+    /// Writes what the cycler draws from, for `status` to prefer over the files.
+    func publishSource() {
+        var status = StatusStore.load()
+        status.source = source.isSelection ? "selection" : "folder"
+        status.holding = source.holdsOne
+        status.intervalSeconds = interval
+        StatusStore.save(status)
+    }
+
+    /// Records what an advance or hold check skipped; `error` replaces `lastError` when given.
+    func recordSkipped(_ list: [CycleStatus.Skipped], error: String? = nil) {
+        skipped = list
+        for item in list { print("[\(timestamp())] skipped \(item.entry): \(item.problem)") }
+        var status = StatusStore.load()
+        status.skipped = list
+        if let error { status.lastError = error }
+        StatusStore.save(status)
+    }
+
+    /// Empties the reported skips, and the error that said nothing was usable.
+    func clearSkipped(keeping ignored: [CycleStatus.Skipped] = []) {
+        skipped = ignored
+        var status = StatusStore.load()
+        status.skipped = ignored
+        if status.lastError?.hasPrefix("none of the") == true { status.lastError = selectionError }
+        StatusStore.save(status)
+    }
+
+    /// While nothing from the list is on screen, looks for an entry that has become usable —
+    /// a built-in finishing its download — rather than waiting out the retry backoff.
+    func pollForEntry() {
+        guard SelectionPlan.shouldApplyForEntry(
+            awaiting: awaitingUsable, source: source, currentKey: currentKey, paused: config.paused,
+            busy: applying || pendingImage != nil || renders.isRendering,
+            resolutions: { resolver.resolveAll(source.entries) }
+        ) else { return }
+        print("[\(timestamp())] a chosen wallpaper is available now: applying")
+        retryWork?.cancel()
+        retryWork = nil
+        retryDelay = 15
+        advanceNow()
+    }
+
+    /// A list of one keeps its wallpaper up: nothing is rendered or set while it already is,
+    /// and Spaces that lost it are reached through `spaceChanged`.
+    func holdCheck(manual: Bool, fromTick: Bool) {
+        guard case .selection(let entries) = source, source.holdsOne,
+              let entry = entries.first(where: { $0.key != nil }) else { return }
+        // Entries this build cannot walk are reported, never held.
+        let ignored = entries.filter { $0.key == nil }.map {
+            CycleStatus.Skipped(entry: $0.label, problem: SelectionProblem.unrecognised.rawValue)
+        }
+        // Before the idle gate: a hold never waits for the user, and must not log a deferral.
+        cancelIdleWait()
+        let decision = SelectionPlan.hold(
+            key: entry.key, resolution: resolver.resolve(entry), currentKey: currentKey, current: current,
+            layoutDrawn: current != nil && !drawn.needsRepair(
+                hasImage: true, renderPending: pendingImage != nil, layout: layout.fingerprint))
+        switch decision {
+        case .idle:
+            if skipped != ignored || StatusStore.load().skipped != ignored { clearSkipped(keeping: ignored) }
+            awaitingUsable = false
+            if manual {
+                invalidateCoverage("next")
+                spaceChanged()
+            }
+        case .apply(let url):
+            resumeTick?.cancel()
+            resumeTick = nil
+            coalescedTick = nil
+            awaitingUsable = false
+            clearSkipped(keeping: ignored)
+            if adoptShowing(url, key: entry.key) { return }
+            print("[\(timestamp())] holding \(entry.label)")
+            pendingKey = entry.key
+            startApply(
+                image: url, layout: layout, origin: .advance(position: "1/1", fromTick: fromTick))
+        case .unusable(let problem, _):
+            awaitingUsable = true
+            let list = [CycleStatus.Skipped(entry: entry.label, problem: problem.rawValue)]
+            recordSkipped(list + ignored, error: SelectionPlan.unavailableMessage(total: 1, skipped: list))
+        }
+    }
+
+    /// After a restart, a desktop already showing the render of the held entry is adopted
+    /// rather than set again, which costs about 2.4s of CPU in WallpaperAgent.
+    func adoptShowing(_ url: URL, key: String?) -> Bool {
+        guard current == nil, let key else { return false }
+        let all = Set(layout.entries.map(\.placement.uuid))
+        let kind = OutputKind.of(url)
+        guard !all.isEmpty,
+              WallpaperApplier.alreadyShowing(source: url, layout: layout, displays: all, kind: kind) == all
+        else { return false }
+        current = url
+        currentKey = key
+        drawn.drew(layout.fingerprint)
+        print("[\(timestamp())] holding \(key): already on screen")
+        var status = StatusStore.load()
+        status.currentImage = url.path
+        status.position = "1/1"
+        status.lastError = selectionError
+        StatusStore.save(status)
+        return true
+    }
+
+    /// Takes the next usable chosen wallpaper, skipping and reporting the ones that are not.
+    func advanceSelection(fromTick: Bool) {
+        guard case .selection(let entries) = source else { return }
+        resumeTick?.cancel()
+        resumeTick = nil
+        coalescedTick = nil
+        cancelIdleWait()
+        if selectionWalk == nil {
+            selectionWalk = SelectionWalk(
+                keys: source.keys, shuffled: config.shuffle, resuming: StateStore.load())
+        }
+        var table: [String: SelectionResolver.Resolution] = [:]
+        for (entry, resolution) in zip(entries, resolver.resolveAll(entries)) {
+            if let key = entry.key { table[key] = resolution }
+        }
+        let outcome = SelectionPlan.advance(walk: &selectionWalk!, entries: entries) {
+            $0.key.flatMap { table[$0] } ?? SelectionResolver.Resolution(problem: .unrecognised)
+        }
+        guard let pick = outcome.pick else {
+            // Nothing changes: the desktop keeps what it shows while the backoff retries.
+            awaitingUsable = true
+            let message = SelectionPlan.unavailableMessage(total: entries.count, skipped: outcome.skipped)
+            print("[\(timestamp())] \(message)")
+            recordSkipped(outcome.skipped, error: message)
+            persistWalk()
+            scheduleRetry()
+            return
+        }
+        awaitingUsable = false
+        retryDelay = 15
+        retryWork?.cancel()
+        retryWork = nil
+        recordSkipped(outcome.skipped)
+        let position = "\(selectionWalk!.index)/\(selectionWalk!.order.count)"
+        print("[\(timestamp())] \(position)  \(pick.key)")
+        pendingKey = pick.key
+        startApply(
+            image: pick.url, layout: layout, origin: .advance(position: position, fromTick: fromTick))
+    }
+
     func scheduleTimer() {
         timer?.invalidate()
         // Where a scheduled tick originates - a resume, a retry and startup all have a user
@@ -990,6 +1282,9 @@ final class Cycler {
         }
         RunLoop.main.add(t, forMode: .common)
         timer = t
+        var status = StatusStore.load()
+        status.timerStartedAt = Date()
+        StatusStore.save(status)
         // A wait belongs to the tick that was due under the old schedule; restarting the
         // clock retires it, or `next` would be chased by a change nobody asked for.
         cancelIdleWait()
@@ -1061,6 +1356,7 @@ final class Cycler {
         renders.cancelCurrent()
         pendingImage = nil
         pendingOrigin = nil
+        pendingKey = nil
         print("[\(timestamp())] \(reason): render cancelled")
         repairLayout()
         DispatchQueue.main.async { [weak self] in self?.flushDeferred() }
@@ -1151,6 +1447,7 @@ final class Cycler {
     ) {
         pendingImage = nil
         pendingOrigin = nil
+        let key = pendingKey
         defer { DispatchQueue.main.async { [weak self] in self?.flushDeferred() } }
         // The arrangement changed after this render started; it was drawn for the old one.
         guard layout.fingerprint == self.layout.fingerprint else {
@@ -1158,6 +1455,7 @@ final class Cycler {
             startApply(image: image, layout: self.layout, displays: displays, origin: origin)
             return
         }
+        if origin.isAdvance { pendingKey = nil }
         var failure: String?
         var rendered: RenderedSet?
         switch result {
@@ -1171,6 +1469,7 @@ final class Cycler {
         case .advance(let position, _):
             if let rendered {
                 current = image
+                currentKey = key
                 // A new image makes every Space stale, including the ones this is about to cover.
                 coverage.clear()
                 coverage.setTTL(interval: interval)
@@ -1182,7 +1481,7 @@ final class Cycler {
                     try? StateStore.save(state)
                 }
                 failure = commitRendered(rendered, layout: layout)
-                if failure == nil { drawn.drew(layout.fingerprint) }
+                if failure == nil { drawn.drew(layout.fingerprint) } else { drawn.forget() }
             }
             var status = StatusStore.load()
             status.position = position
@@ -1194,14 +1493,19 @@ final class Cycler {
             } else {
                 status.currentImage = image.path
                 status.appliedAt = Date()
-                status.lastError = nil
+                status.lastError = selectionError
             }
             StatusStore.save(status)
             // Reloaded: the run loop turned during the commit, so an earlier copy may be stale.
             var after = StateStore.load()
             // Optional-chained: the playlist can be cleared mid-render, and persisting the old
             // position would write an index for a directory we have left.
-            playlist?.persist(into: &after)
+            // By what was rendered, not `source`: the run loop turns during the commit.
+            if key != nil {
+                selectionWalk?.persist(into: &after)
+            } else {
+                playlist?.persist(into: &after)
+            }
             try? StateStore.save(after)
             if rendered == nil { repairLayout() }
         case .layout:
@@ -1235,7 +1539,23 @@ final class Cycler {
         reloadConfigIfChanged()
         // After the reload, so a resume written to the config takes effect on this tick
         // rather than the one after it.
-        guard !config.paused else { cancelIdleWait(); return }
+        if !config.paused { refreshSelectionIfModified() }
+        switch SelectionPlan.tickAction(
+            source: source, paused: config.paused, scheduled: scheduled, resumePending: resumeTick != nil
+        ) {
+        case .paused:
+            cancelIdleWait()
+            return
+        case .hold:
+            holdCheck(manual: false, fromTick: true)
+            return
+        case .advance(let gated):
+            if gated, waitForQuiet() { return }
+            advanceSelection(fromTick: true)
+            return
+        case .folder:
+            break
+        }
         guard ensurePlaylist() != nil else { cancelIdleWait(); return }
         // Last, so a config edit still lands mid-wait. A queued resume skips the gate: it
         // retires any wait armed here, logging a deferral that never happened.
@@ -1303,6 +1623,16 @@ final class Cycler {
             return
         }
         reloadConfigIfChanged()
+        refreshSelectionIfModified()
+        if source.isSelection {
+            if !config.paused { scheduleTimer() }
+            if source.holdsOne {
+                holdCheck(manual: true, fromTick: false)
+            } else {
+                advanceSelection(fromTick: false)
+            }
+            return
+        }
         guard rescanPlaylist() else { return }
         // Restarting the interval is only meaningful when one is running.
         if !config.paused { scheduleTimer() }
@@ -1313,6 +1643,7 @@ final class Cycler {
     /// superseded, and the entry it was for stays consumed.
     func advance(fromTick: Bool) {
         guard playlist != nil else { return }
+        pendingKey = nil
         // Whatever route got here satisfies a pending resume-triggered tick.
         resumeTick?.cancel()
         resumeTick = nil
@@ -1478,6 +1809,8 @@ func reconfigCallback(_ display: CGDirectDisplayID, _ flags: CGDisplayChangeSumm
     // waking display resetting its per-Space wallpaper does not change.
     cycler?.invalidateCoverage("displays reconfigured")
     cycler?.layoutChanged()
+    // The Space in front may have lost the wallpaper without any switch to announce it.
+    cycler?.spaceChanged()
 }
 
 /// Subscribes `cycle` to Space switches; the caller must then run `NSApplication`, since
@@ -1501,6 +1834,7 @@ func startFollowingSpaces() -> Bool {
     ] {
         center.addObserver(forName: name, object: nil, queue: .main) { _ in
             cycler?.invalidateCoverage(reason)
+            cycler?.spaceChanged()
         }
     }
     return true
@@ -1526,12 +1860,19 @@ func cmdCycle() throws {
     }
 
     let config = overrides.applied(to: ConfigStore.load())
-    guard config.playlistDirectory != nil else {
+    // `cycle <dir>` forces the folder for this run, as every flag outranks the files.
+    let selectionMTime = (try? FileManager.default.attributesOfItem(
+        atPath: SelectionStore.url.path)[.modificationDate]) as? Date
+    let (initialSource, selectionError) = CycleSource.choose(
+        SelectionStore.load(), forceFolder: overrides.playlistDirectory != nil, previous: .folder)
+    guard config.playlistDirectory != nil || initialSource.isSelection else {
         fail("""
         no playlist directory. Either pass one:
                wallspan cycle <directory>
              or set it once and let the config drive it:
                wallspan config set --dir ~/Pictures/Backgrounds --interval 15m
+             or choose wallpapers:
+               wallspan select set system:Sonoma ~/Pictures/a.jpg
         """)
     }
 
@@ -1546,9 +1887,17 @@ func cmdCycle() throws {
     let c = Cycler(layout: layout, config: config, overrides: overrides)
     c.logSkips = args.has("verbose")
     c.coverage.setTTL(interval: c.interval)
+    c.source = initialSource
+    c.selectionError = selectionError
+    c.selectionMTime = selectionMTime
     cycler = c
 
-    print("cycling \(config.playlistDirectory!)")
+    if initialSource.isSelection {
+        print("cycling \(initialSource.entries.count) chosen wallpaper(s)")
+    } else {
+        print("cycling \(config.playlistDirectory!)")
+    }
+    if let selectionError { print(selectionError) }
     print("interval \(ConfigStore.formatInterval(c.interval)), "
           + "\(config.shuffle ? "shuffled" : "sequential")"
           + (overrides.intervalSeconds == nil
@@ -1566,6 +1915,14 @@ func cmdCycle() throws {
     }
     print("ctrl-c to stop; run `wallspan restore` to put your old wallpaper back\n")
 
+    c.publishSource()
+    // A previous run's skips describe nothing now.
+    c.clearSkipped()
+    if let selectionError {
+        var status = StatusStore.load()
+        status.lastError = selectionError
+        StatusStore.save(status)
+    }
     c.tick()
     c.scheduleTimer()
     c.startConfigWatch()
@@ -1651,8 +2008,9 @@ func relative(_ date: Date, from now: Date = Date()) -> String {
 
 func cmdStatus() throws {
     let cfg = ConfigStore.load()
+    let cycleStatus = StatusStore.load()
     let report = Contract.StatusReport(
-        config: cfg, status: StatusStore.load(),
+        config: cfg, status: cycleStatus,
         imageCount: cfg.directoryURL.flatMap { try? Playlist.scan($0, recursive: cfg.recursive).count },
         holder: InstanceLock.holder()
     )
@@ -1662,6 +2020,10 @@ func cmdStatus() throws {
     print("cycling   : \(report.running ? "yes\(pid)" : "no")")
     print("paused    : \(report.paused ? "yes" : "no")")
     print("interval  : \(ConfigStore.formatInterval(report.intervalSeconds))")
+    if report.source == "selection" {
+        print("source    : chosen list, \(report.selectionCount) wallpaper(s)")
+    }
+    if let error = report.selectionError { print("selection : \(error)") }
     if let dir = report.playlistDirectory {
         // nil count means the scan failed, which is a different problem from an empty
         // folder — and saying "unreadable" for a directory nobody set would be nonsense.
@@ -1674,7 +2036,12 @@ func cmdStatus() throws {
         print("current   : \(URL(fileURLWithPath: image).lastPathComponent)\(pos)")
     }
     if let at = report.appliedAt { print("applied   : \(relative(at))") }
-    if let next = report.nextAt { print("next      : \(relative(next))") }
+    if let next = report.nextAt {
+        print("next      : \(relative(next))")
+    } else if report.running, cycleStatus.holding == true, let image = report.currentImage {
+        print("holding   : \(URL(fileURLWithPath: image).lastPathComponent)")
+    }
+    for item in report.skipped { print("skipped   : \(item.entry) (\(item.problem))") }
     // Without this the line above reads as overdue for the whole wait, which is the
     // confusion `deferredSince` exists to prevent.
     if let held = report.deferredSince {
@@ -1762,16 +2129,21 @@ func cmdAgent() throws {
         var cfg = ConfigStore.load()
         if applyConfigFlags(to: &cfg) { try ConfigStore.save(cfg) }
 
-        guard let dir = cfg.directoryURL else {
-            fail("""
-            no playlist directory configured. Either:
-                   wallspan agent install --dir ~/Pictures/Backgrounds --interval 15m
-                 or set it first with `wallspan config set --dir <path>`
-            """)
+        // A chosen list runs without a folder, so one is only required when it is not in use.
+        let listInUse = SelectionSummary.load().source == "selection"
+        if !listInUse {
+            guard let dir = cfg.directoryURL else {
+                fail("""
+                no playlist directory configured. Either:
+                       wallspan agent install --dir ~/Pictures/Backgrounds --interval 15m
+                     or set it first with `wallspan config set --dir <path>`
+                     or choose wallpapers with `wallspan select set …`
+                """)
+            }
+            var isDir: ObjCBool = false
+            guard FileManager.default.fileExists(atPath: dir.path, isDirectory: &isDir), isDir.boolValue
+            else { fail("configured directory does not exist: \(dir.path)", code: .noSuchFile) }
         }
-        var isDir: ObjCBool = false
-        guard FileManager.default.fileExists(atPath: dir.path, isDirectory: &isDir), isDir.boolValue
-        else { fail("configured directory does not exist: \(dir.path)", code: .noSuchFile) }
 
         // --binary points the agent at a binary that already lives where it should, with
         // no staged copy. An app bundle uses this to run the CLI from inside itself; a copy
@@ -1856,6 +2228,18 @@ func usage() {
           the config, and re-reads it every tick. --verbose also logs the Space
           switches that needed no work. --idle-defer holds a scheduled change until
           you stop typing; arriving at a Space and `next` never wait.
+
+      wallspan select set <entry>...
+      wallspan select show
+      wallspan select folder
+          Cycle a chosen list instead of the whole folder. An entry is
+          system:<name> for a macOS wallpaper (see `system list`) or a path to an
+          image; a file whose name starts with system: is written ./system:...
+          One entry stays up and follows you to every desktop and display change;
+          two or more rotate on the interval, in your order or shuffled. A
+          wallpaper that is missing is skipped and reported, and stays in the
+          list. `select folder` goes back to the folder, which keeps its
+          settings; the list is kept for next time. Video wallpapers are refused.
 
     DRIVING A RUNNING CYCLER
       wallspan status
@@ -1943,7 +2327,7 @@ func usage() {
 /// than emitting prose a caller cannot tell from a crash.
 let jsonCapable: Set<String> = [
     "info", "apply", "restore", "layout", "config", "agent",
-    "status", "next", "pause", "resume", "version", "calibrate", "system",
+    "status", "next", "pause", "resume", "version", "calibrate", "system", "select",
 ]
 
 if jsonMode, !jsonCapable.contains(args.subcommand) {
@@ -1976,6 +2360,7 @@ do {
     case "layout":      try cmdLayout()
     case "calibrate":   try cmdCalibrate()
     case "system":      try cmdSystem()
+    case "select":      try cmdSelect()
     case "config":      try cmdConfig()
     case "agent":       try cmdAgent()
     case "restore":     try cmdRestore()

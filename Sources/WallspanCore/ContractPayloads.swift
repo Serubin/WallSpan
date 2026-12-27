@@ -178,8 +178,21 @@ extension Contract {
         /// Where these settings live, so a front-end can offer to reveal the file — and so
         /// a test harness can confirm it redirected the support directory before writing.
         public var configPath: String
+        /// `folder` or `selection`: what the cycler runs. The chosen list lives in
+        /// `selection.json`, so `config.json` never carries it.
+        public var source: String
+        /// Stored list entries, counted while `source` is `folder` too.
+        public var selectionCount: Int
+        /// Why `selection.json` cannot be read; null when it can.
+        public var selectionError: String?
 
-        public init(_ cfg: CycleConfig, imageCount: Int?) {
+        public init(
+            _ cfg: CycleConfig, imageCount: Int?,
+            selection: SelectionSummary = SelectionSummary.load()
+        ) {
+            source = selection.source
+            selectionCount = selection.count
+            selectionError = selection.error
             playlistDirectory = cfg.playlistDirectory
             intervalSeconds = cfg.intervalSeconds
             shuffle = cfg.shuffle
@@ -187,6 +200,21 @@ extension Contract {
             paused = cfg.paused
             self.imageCount = imageCount
             configPath = ConfigStore.url.path
+        }
+
+        // Synthesized encoding drops nil values; the new nullable field is an explicit null.
+        public func encode(to encoder: Encoder) throws {
+            var c = encoder.container(keyedBy: CodingKeys.self)
+            try c.encodeIfPresent(playlistDirectory, forKey: .playlistDirectory)
+            try c.encode(intervalSeconds, forKey: .intervalSeconds)
+            try c.encode(shuffle, forKey: .shuffle)
+            try c.encode(recursive, forKey: .recursive)
+            try c.encode(paused, forKey: .paused)
+            try c.encodeIfPresent(imageCount, forKey: .imageCount)
+            try c.encode(configPath, forKey: .configPath)
+            try c.encode(source, forKey: .source)
+            try c.encode(selectionCount, forKey: .selectionCount)
+            try c.encode(selectionError, forKey: .selectionError)
         }
     }
 
@@ -211,8 +239,21 @@ extension Contract {
         /// Set while a due change waits for the user to stop typing, so a caller can
         /// explain a `nextAt` that has passed instead of rendering it overdue.
         public var deferredSince: Date?
+        /// `folder` or `selection`. A running cycler's own answer wins, because `cycle <dir>`
+        /// and an unreadable `selection.json` make it differ from what the files say.
+        public var source: String
+        /// Stored list entries, counted while `source` is `folder` too.
+        public var selectionCount: Int
+        /// Why `selection.json` cannot be read; null when it can.
+        public var selectionError: String?
+        /// Chosen wallpapers the last advance or hold check could not use. Empty when none,
+        /// and while nothing is running.
+        public var skipped: [CycleStatus.Skipped]
 
-        public init(config: CycleConfig, status: CycleStatus, imageCount: Int?, holder: pid_t?) {
+        public init(
+            config: CycleConfig, status: CycleStatus, imageCount: Int?, holder: pid_t?,
+            selection: SelectionSummary = SelectionSummary.load()
+        ) {
             running = holder != nil
             pid = holder.flatMap { $0 > 0 ? Int($0) : nil }
             paused = config.paused
@@ -225,13 +266,91 @@ extension Contract {
             self.imageCount = imageCount
             currentImage = status.currentImage
             appliedAt = status.appliedAt
-            nextAt = (running && !config.paused)
-                ? status.appliedAt?.addingTimeInterval(effective)
+            // Only a cycler that knows the chosen list writes `source`; one without it is
+            // cycling the folder whatever `selection.json` says.
+            source = running ? (status.source ?? "folder") : selection.source
+            selectionCount = selection.count
+            selectionError = selection.error
+            skipped = running ? (status.skipped ?? []) : []
+            // A held wallpaper has nothing coming, so a countdown would be a lie.
+            let holding = running && (status.holding ?? false)
+            // From whichever is later: the interval clock restarts without a new image.
+            let anchor = status.appliedAt.map { max($0, status.timerStartedAt ?? .distantPast) }
+            nextAt = (running && !config.paused && !holding)
+                ? anchor?.addingTimeInterval(effective)
                 : nil
             position = status.position
             lastError = status.lastError
             // A dead cycler's last deferral is not still waiting, same reasoning as `nextAt`.
             deferredSince = running ? status.deferredSince : nil
+        }
+
+        // Synthesized encoding drops nil values; the new nullable field is an explicit null.
+        public func encode(to encoder: Encoder) throws {
+            var c = encoder.container(keyedBy: CodingKeys.self)
+            try c.encode(running, forKey: .running)
+            try c.encodeIfPresent(pid, forKey: .pid)
+            try c.encode(paused, forKey: .paused)
+            try c.encode(intervalSeconds, forKey: .intervalSeconds)
+            try c.encodeIfPresent(playlistDirectory, forKey: .playlistDirectory)
+            try c.encodeIfPresent(imageCount, forKey: .imageCount)
+            try c.encodeIfPresent(currentImage, forKey: .currentImage)
+            try c.encodeIfPresent(appliedAt, forKey: .appliedAt)
+            try c.encodeIfPresent(nextAt, forKey: .nextAt)
+            try c.encodeIfPresent(position, forKey: .position)
+            try c.encodeIfPresent(lastError, forKey: .lastError)
+            try c.encodeIfPresent(deferredSince, forKey: .deferredSince)
+            try c.encode(source, forKey: .source)
+            try c.encode(selectionCount, forKey: .selectionCount)
+            try c.encode(selectionError, forKey: .selectionError)
+            try c.encode(skipped, forKey: .skipped)
+        }
+    }
+
+    /// The chosen list and what each entry resolves to right now.
+    public struct SelectionReport: Codable {
+        public struct Entry: Codable {
+            /// `system` or `file`; null for an entry this wallspan does not understand.
+            public var kind: String?
+            public var name: String?
+            public var path: String?
+            /// The file that would be rendered now, or null.
+            public var resolvedPath: String?
+            /// `dynamic` or `static` when known.
+            public var wallpaperKind: String?
+            /// Null when the entry is usable, else why not.
+            public var problem: String?
+
+            // Synthesized encoding drops nil values; every key here is always present.
+            public func encode(to encoder: Encoder) throws {
+                var c = encoder.container(keyedBy: CodingKeys.self)
+                try c.encode(kind, forKey: .kind)
+                try c.encode(name, forKey: .name)
+                try c.encode(path, forKey: .path)
+                try c.encode(resolvedPath, forKey: .resolvedPath)
+                try c.encode(wallpaperKind, forKey: .wallpaperKind)
+                try c.encode(problem, forKey: .problem)
+            }
+        }
+
+        public var active: Bool
+        public var selectionPath: String
+        public var entries: [Entry]
+
+        public init(_ selection: Selection, resolver: SelectionResolver = SelectionResolver()) {
+            active = selection.active
+            selectionPath = SelectionStore.url.path
+            let resolved = resolver.resolveAll(selection.entries)
+            entries = zip(selection.entries, resolved).map { entry, r in
+                var out = Entry(
+                    resolvedPath: r.url?.path, wallpaperKind: r.kind, problem: r.problem?.rawValue)
+                switch entry {
+                case .system(let name): out.kind = "system"; out.name = name
+                case .file(let path): out.kind = "file"; out.path = path
+                case .unrecognised: out.wallpaperKind = nil
+                }
+                return out
+            }
         }
     }
 

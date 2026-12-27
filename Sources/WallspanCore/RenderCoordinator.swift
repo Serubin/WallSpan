@@ -12,6 +12,9 @@ public struct DrawnLayout {
 
     public mutating func drew(_ layoutFingerprint: String) { fingerprint = layoutFingerprint }
 
+    /// A commit that failed leaves the desktop on an unknown picture, so nothing counts as drawn.
+    public mutating func forget() { fingerprint = nil }
+
     /// True when an image is on screen, no render is in flight, and it was drawn for another layout.
     public func needsRepair(hasImage: Bool, renderPending: Bool, layout: String) -> Bool {
         hasImage && !renderPending && fingerprint != layout
