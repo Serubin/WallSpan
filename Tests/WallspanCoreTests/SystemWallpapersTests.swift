@@ -197,4 +197,23 @@ final class SystemWallpapersTests: XCTestCase {
         XCTAssertEqual(SystemWallpapers.videoName("Sonoma Graphic Light Portrait"), "Sonoma Graphic")
         XCTAssertEqual(SystemWallpapers.videoName("Plain"), "Plain")
     }
+
+    // MARK: - JSON report
+
+    private func reportObject(_ w: SystemWallpaper) throws -> [String: Any] {
+        let data = try JSONOutput.encoder().encode(Contract.SystemWallpaperReport(w))
+        return try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+    }
+
+    func testNotDownloadedReportEncodesPathAsNull() throws {
+        let obj = try reportObject(SystemWallpaper(name: "Sequoia", kind: .dynamic, path: nil))
+        XCTAssertTrue(obj["path"] is NSNull, "path must be present as null: \(obj)")
+        XCTAssertEqual(obj["local"] as? Bool, false)
+    }
+
+    func testDownloadedReportCarriesItsPath() throws {
+        let url = URL(fileURLWithPath: "/tmp/a.heic")
+        let obj = try reportObject(SystemWallpaper(name: "A", kind: .still, path: url))
+        XCTAssertEqual(obj["path"] as? String, "/tmp/a.heic")
+    }
 }

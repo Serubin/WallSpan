@@ -60,6 +60,26 @@ assert not missing, f"missing {missing}"
     fi
 }
 
+# Every element of an array payload carries these keys, `null` values included.
+expect_element_fields() {
+    local key="$1"; shift
+    local cmd="$1"; shift
+    local out
+    out="$("$BIN" $cmd --json 2>/dev/null)"
+    if printf '%s' "$out" | python3 -c '
+import sys, json
+items = json.load(sys.stdin)[sys.argv[1]]
+assert isinstance(items, list), "not an array"
+bad = [(i, f) for i, d in enumerate(items) for f in sys.argv[2:] if f not in d]
+assert not bad, f"missing {bad[:3]}"
+' "$key" "$@" 2>/dev/null; then
+        echo "  ok        $cmd --json  -> every element has $*"
+    else
+        echo "  FAIL      $cmd --json  every element should carry: $*"
+        fails=$((fails + 1))
+    fi
+}
+
 # Refused, but still as an envelope.
 expect_refused() {
     local out rc
@@ -99,6 +119,7 @@ expect_envelope status    status
 expect_envelope arrange   layout arrange --dry-run
 expect_envelope applied   apply /nonexistent.jpg
 expect_envelope systemWallpapers system list
+expect_element_fields systemWallpapers "system list" name kind local path
 # Resolved before the layout loads, so these answer even with no display.
 expect_envelope applied   apply --system "No Such Wallpaper" --dry-run
 expect_envelope applied   apply --system "Sonoma Graphic" --dry-run
