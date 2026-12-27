@@ -89,6 +89,9 @@ a feature arrived.
 | `layout arrange --json` | `arrange` | Add `--dry-run` to preview, `--revert` to undo. |
 | `config show --json` | `config` | |
 | `config set … --json` | `config` | The state after the write. |
+| `select show --json` | `selection` | The chosen list and what each entry resolves to. See below. |
+| `select set <entry>… --json` | `selection` | Replaces the list and switches it on. |
+| `select folder --json` | `selection` | Switches the list off; the entries are kept. |
 | `status --json` | `status` | Everything a status display needs. See below. |
 | `pause --json` / `resume --json` | `config` | |
 | `next --json` | `next` | `{pid, signal}`. The effect is async — poll `status` for it. |
@@ -114,12 +117,66 @@ countdown for a cycler that died an hour ago.
   inferred from a pid, so a stale lock file reads as "nobody" and a recycled pid cannot
   masquerade as a live cycler.
 - `nextAt` — when the next change is due, already computed. `null` exactly when a countdown
-  would be a lie: nothing running, paused, or nothing applied yet.
+  would be a lie: nothing running, paused, nothing applied yet, or a single chosen wallpaper
+  is being held. It counts from the later of `appliedAt` and the last interval restart, so it
+  is right after a hold ends, a `next` or a resume.
 - `intervalSeconds` — a running cycler's *effective* interval, which is not always the
   config's: `cycle --interval 10m` overrides the file for that run.
 - `lastError` — why the last tick failed, cleared by the next one that succeeds. This is how
   an unreadable playlist directory reaches a UI at all: the agent runs under launchd and
   cannot raise a TCC prompt, so without this the folder just appears to do nothing.
+
+- `source` — `folder` or `selection`: what the cycler draws from. A running cycler's own
+  answer, because `cycle <dir>` and an unreadable `selection.json` make it differ from what
+  the files say. `config` carries the same field, computed from the files.
+- `selectionCount` — entries stored in `selection.json`, counted while `source` is `folder`
+  too, because `select folder` keeps them.
+- `selectionError` — `null`, or why `selection.json` cannot be read.
+- `skipped` — `[{entry, problem}]` the last advance or hold check could not use, empty when
+  nothing was skipped. `entry` is `system:<name>` or `file:<path>`; `problem` is a `selection`
+  problem below. A skipped entry is still in the list.
+
+### The chosen list
+
+`wallspan select set` points the cycler at a list instead of the folder. An entry is
+`system:<name>`, or anything else, which is read as a path (a file named `system:…` is passed
+as `./system:…`). A `.madesktop` path is stored as the built-in it names. Duplicates are
+dropped, keeping the first; order is kept. Nothing is written when any entry is refused:
+`bad_argument` (no entries, or a name matching more than one wallpaper),
+`system_wallpaper_not_found`, `unsupported_wallpaper` (a video, or a file that is not an
+image), or `no_such_file`. A built-in that is not downloaded yet is accepted, because the app
+may be downloading it.
+
+`selection` is `{active, selectionPath, entries[]}`, every key always present. Each entry is
+`{kind, name, path, resolvedPath, wallpaperKind, problem}`:
+
+- `kind` is `system` (with `name`, and `path` null) or `file` (with `path`, and `name` null);
+  null for an entry this wallspan does not understand, which is kept as it is.
+- `resolvedPath` is the file that would be rendered now, or null. `wallpaperKind` is `dynamic`,
+  `static` or null.
+- `problem` is null when the entry is usable, else `system_wallpaper_not_downloaded`,
+  `system_wallpaper_not_found`, `no_such_file`, `unsupported_wallpaper` or
+  `unrecognised_entry`. A missing entry stays in the list and says why.
+
+One entry is held: the cycler keeps it up, applies it to a Space that does not have it when
+you switch there and after a display change, and an interval tick renders nothing. `next`
+applies it only if it is not already on screen. Two or more rotate on the interval, in the
+given order or shuffled, and a running cycler picks up a changed list within about five
+seconds. If every entry is missing the desktop is left as it is, `lastError` says so, and
+the cycler retries; a built-in that finishes downloading is picked up within about five
+seconds.
+
+`select folder` returns to the folder and keeps the entries; with no folder configured it
+fails with `no_playlist_directory`. `config` and `status` report `source` and
+`selectionCount`. `cycle <dir>` forces the folder for that run.
+
+The list lives in `selection.json` beside `config.json`, never in `config.json`: a wallspan
+that predates it (1.0.1) re-encodes only the keys it knows on every config write, which would
+drop a new one. That version ignores `selection.json`: its cycler cycles the folder (or
+refuses to start with none), and its rewrites of `state.json` restart the list's pass. A file
+that cannot be parsed is never rewritten by `select folder`, which fails with
+`selection_unreadable`; `select set` replaces it. A running cycler keeps what it was running
+and sets `lastError`. A front-end feature-detects `select` in `version`'s `commands`.
 
 ### Dynamic wallpapers
 
@@ -221,6 +278,7 @@ Codes are stable; `message` is not — never parse it.
 | `unsupported_wallpaper` | a video wallpaper, or a dynamic one over the 32-frame limit or the 2 GiB render-memory limit |
 | `system_wallpaper_not_downloaded` | a macOS wallpaper that is not on disk yet, from `apply --system` or `apply <path>.madesktop`; the user picks it once in System Settings > Wallpaper |
 | `system_wallpaper_not_found` | no macOS wallpaper has that name, from `apply --system` or `apply <path>.madesktop` |
+| `selection_unreadable` | `selection.json` exists but is not a chosen list; `select set` replaces it |
 | `internal_error` | anything else — show `message`, do not branch on it |
 
 ## Checking it

@@ -35,6 +35,8 @@ public enum JSONOutput {
         /// A macOS wallpaper that exists but has not been downloaded yet.
         case systemWallpaperNotDownloaded = "system_wallpaper_not_downloaded"
         case systemWallpaperNotFound = "system_wallpaper_not_found"
+        /// `selection.json` exists but is not a chosen list; it is left as it is.
+        case selectionUnreadable = "selection_unreadable"
         case internalError = "internal_error"
     }
 

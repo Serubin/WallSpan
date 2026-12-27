@@ -116,6 +116,8 @@ expect_envelope sets      layout list
 expect_envelope config    config show
 expect_envelope agent     agent status
 expect_envelope status    status
+expect_envelope selection select show
+expect_fields selection "select show" active selectionPath entries
 expect_envelope arrange   layout arrange --dry-run
 expect_envelope applied   apply /nonexistent.jpg
 expect_envelope systemWallpapers system list
@@ -136,6 +138,7 @@ expect_envelope layout    layout nudge 0 --dx 20in
 
 echo "refused:"
 expect_refused cycle
+expect_refused select set
 expect_refused selftest
 expect_refused preview
 expect_refused _render-dynamic
@@ -163,6 +166,12 @@ case "$reported" in
         expect_envelope arrange   layout arrange
         expect_envelope arrange   layout arrange --revert
         expect_envelope config    config set --interval 30m
+        # The chosen list: set with a file and a built-in, then back to a folder.
+        touch "$SCRATCH/chosen.png"
+        mkdir -p "$SCRATCH/folder"
+        expect_envelope selection select set "$SCRATCH/chosen.png" "system:Sonoma"
+        expect_envelope config    config set --dir "$SCRATCH/folder"
+        expect_envelope selection select folder
         expect_envelope config    pause
         expect_envelope config    resume
         expect_envelope restored  restore

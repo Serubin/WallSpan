@@ -36,6 +36,10 @@ public struct WallspanState: Codable {
     public var playlistIndex: Int?
     /// Whether `playlistOrder` is shuffled, so toggling shuffle does not resume the old walk.
     public var playlistShuffled: Bool?
+    /// The chosen list's own walk, kept apart so switching back to the folder resumes it.
+    public var selectionOrder: [String]?
+    public var selectionIndex: Int?
+    public var selectionShuffled: Bool?
 
     public init() {}
 }

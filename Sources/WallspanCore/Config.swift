@@ -61,8 +61,18 @@ public enum ConfigStore {
     public static func load() -> CycleConfig { file.load(default: CycleConfig()) }
     public static func save(_ cfg: CycleConfig) throws { try file.save(cfg) }
 
-    public static func describe(_ cfg: CycleConfig) -> String {
+    public static func describe(
+        _ cfg: CycleConfig, selection: SelectionSummary = SelectionSummary.load()
+    ) -> String {
         var out = "cycle configuration (\(url.path))\n\n"
+        if let error = selection.error {
+            out += "  source    : folder  (\(error))\n"
+        } else if selection.source == "selection" {
+            out += "  source    : chosen list, \(selection.count) wallpaper\(selection.count == 1 ? "" : "s") "
+                + "(`wallspan select folder` returns to the folder)\n"
+        } else {
+            out += "  source    : folder\n"
+        }
         out += "  directory : \(cfg.playlistDirectory ?? "(not set)")\n"
         out += "  interval  : \(formatInterval(cfg.intervalSeconds))\n"
         out += "  order     : \(cfg.shuffle ? "shuffled" : "sequential")\n"

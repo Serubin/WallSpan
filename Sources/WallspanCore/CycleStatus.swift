@@ -24,6 +24,27 @@ public struct CycleStatus: Codable {
     /// waiting. Without it a countdown computed from `appliedAt` runs past zero during a
     /// deferral and the cycler reads as stuck rather than polite.
     public var deferredSince: Date?
+    /// A chosen wallpaper the last advance or hold check could not use, and why.
+    public struct Skipped: Codable, Equatable {
+        public var entry: String
+        public var problem: String
+
+        public init(entry: String, problem: String) {
+            self.entry = entry
+            self.problem = problem
+        }
+    }
+
+    /// What the last advance or hold check skipped; empty when nothing was.
+    public var skipped: [Skipped]?
+    /// When the interval clock last restarted, so a countdown after a hold ends, a `next`
+    /// or a resume counts from then rather than from a stale `appliedAt`.
+    public var timerStartedAt: Date?
+    /// What the running cycler draws from (`folder` or `selection`), which a front-end cannot
+    /// work out from the files when `cycle <dir>` or an unreadable selection overrides them.
+    public var source: String?
+    /// True while the cycler holds a single chosen wallpaper, so no change is coming.
+    public var holding: Bool?
     public var updatedAt: Date
 
     public init(
