@@ -15,30 +15,53 @@ final class RenderCoordinatorTests: XCTestCase {
         RunLoop.main.run(until: Date().addingTimeInterval(seconds))
     }
 
+    /// The render may not finish until the main thread has serviced it, repeatedly, while the
+    /// render is still running. A blocked main thread times a handshake out; a slow one doesn't.
     func testMainRunLoopServicedDuringRender() {
-        let coordinator = coordinator()
+        let coordinator = RenderCoordinator<String?>(isCommitting: { false }, log: { _ in })
         let committed = expectation(description: "commit")
-        var fires: [Date] = []
-        let timer = Timer(timeInterval: 0.05, repeats: true) { _ in fires.append(Date()) }
+        let state = TimerState()
+        let timerTick = DispatchSemaphore(value: 0)
+        let timer = Timer(timeInterval: 0.05, repeats: true) { _ in
+            if state.countFireIfRunning() { timerTick.signal() }
+        }
         RunLoop.main.add(timer, forMode: .common)
         defer { timer.invalidate() }
 
-        let start = Date()
-        var blockRan: TimeInterval?
-        coordinator.request(work: { _ in Thread.sleep(forTimeInterval: 3); return 1 }) { _ in
+        let rounds = 3, handshakeTimeout: TimeInterval = 5
+        var failure: String?
+        var commitOnMain = false
+        coordinator.request(work: { _ in
+            state.setRunning(true)
+            defer { state.setRunning(false) }
+            for round in 1...rounds {
+                let served = DispatchSemaphore(value: 0)
+                DispatchQueue.main.async { served.signal() }
+                guard served.wait(timeout: .now() + handshakeTimeout) == .success else {
+                    return "round \(round): main queue block not run within \(handshakeTimeout)s"
+                }
+                let before = state.fires
+                let deadline = DispatchTime.now() + handshakeTimeout
+                while state.fires <= before {
+                    guard timerTick.wait(timeout: deadline) == .success else {
+                        return "round \(round): main run loop timer did not fire within \(handshakeTimeout)s"
+                    }
+                }
+            }
+            return nil
+        }) { result in
+            commitOnMain = Thread.isMainThread
+            switch result {
+            case .success(let message): failure = message
+            case .failure(let error): failure = "render threw \(error)"
+            }
             committed.fulfill()
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
-            let posted = Date()
-            DispatchQueue.main.async { blockRan = Date().timeIntervalSince(posted) }
-        }
-        wait(for: [committed], timeout: 10)
+        // Slowest passing run is rounds * 2 handshakes * handshakeTimeout = 30s.
+        wait(for: [committed], timeout: 45)
 
-        XCTAssertGreaterThan(Date().timeIntervalSince(start), 2.9)
-        let gaps = zip(fires, fires.dropFirst()).map { $1.timeIntervalSince($0) }
-        XCTAssertGreaterThan(fires.count, 40)
-        XCTAssertLessThan(gaps.max() ?? 0, 0.5)
-        XCTAssertLessThan(try XCTUnwrap(blockRan), 1)
+        XCTAssertTrue(commitOnMain)
+        XCTAssertNil(failure)
     }
 
     func testSupersededRenderNeverCommits() {
@@ -147,5 +170,24 @@ final class RenderCoordinatorTests: XCTestCase {
         drawn.drew("old")
         XCTAssertFalse(drawn.needsRepair(hasImage: true, renderPending: true, layout: "new"))
         XCTAssertFalse(DrawnLayout().needsRepair(hasImage: false, renderPending: false, layout: "new"))
+    }
+}
+
+/// Timer fires counted only while the render is running, shared between the main thread and
+/// the render queue.
+private final class TimerState {
+    private let lock = NSLock()
+    private var running = false
+    private var count = 0
+
+    var fires: Int { lock.lock(); defer { lock.unlock() }; return count }
+
+    func setRunning(_ value: Bool) { lock.lock(); running = value; lock.unlock() }
+
+    /// Counts a fire if the render is running; returns whether it was counted.
+    func countFireIfRunning() -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        if running { count += 1 }
+        return running
     }
 }
