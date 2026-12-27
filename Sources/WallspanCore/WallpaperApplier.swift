@@ -45,7 +45,7 @@ public enum OutputKind {
     var fileExtension: String { self == .png ? "png" : "heic" }
 
     /// Only dynamic output is salted, so static render keys stay as they were.
-    var keySalt: String { self == .png ? "" : "|dynamic-heic-v2" }
+    var keySalt: String { self == .png ? "" : "|dynamic-heic-v3" }
 
     /// What `source` renders to. A file that cannot be inspected is treated as a still,
     /// and fails in the render with the real error.
