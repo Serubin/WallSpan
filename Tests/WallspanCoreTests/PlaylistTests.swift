@@ -254,4 +254,33 @@ final class PlaylistTests: XCTestCase {
         XCTAssertEqual(resumed.order.map(\.path), p.order.map(\.path))
         XCTAssertEqual(resumed.index, p.index)
     }
+
+    // MARK: - folder list
+
+    func testFolderReportListsExactlyWhatScanFinds() throws {
+        touch("a.png", "b.jpg", "notes.txt", "sub/c.png")
+        for recursive in [false, true] {
+            let report = try Contract.FolderReport(scanning: dir, recursive: recursive)
+            XCTAssertEqual(
+                report.images.map(\.path), try Playlist.scan(dir, recursive: recursive).map(\.path))
+            XCTAssertEqual(report.recursive, recursive)
+            XCTAssertEqual(report.directory, dir.path)
+        }
+        XCTAssertEqual(try Contract.FolderReport(scanning: dir, recursive: true).images.count, 3)
+    }
+
+    func testFolderReportCallsAnUndecodableStillStatic() throws {
+        touch("a.png")
+        let image = try XCTUnwrap(Contract.FolderReport(scanning: dir, recursive: false).images.first)
+        XCTAssertEqual(image.wallpaperKind, "static")
+        XCTAssertNil(image.follows)
+        let data = try JSONOutput.encoder().encode(image)
+        let object = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        XCTAssertTrue(object["follows"] is NSNull)
+    }
+
+    func testFolderReportFailsOnAMissingDirectory() {
+        XCTAssertThrowsError(try Contract.FolderReport(
+            scanning: dir.appendingPathComponent("nope"), recursive: false))
+    }
 }

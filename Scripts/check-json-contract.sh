@@ -121,7 +121,10 @@ expect_fields selection "select show" active selectionPath entries
 expect_envelope arrange   layout arrange --dry-run
 expect_envelope applied   apply /nonexistent.jpg
 expect_envelope systemWallpapers system list
-expect_element_fields systemWallpapers "system list" name kind local path source downloadPath
+expect_element_fields systemWallpapers "system list" \
+    name kind local path source downloadPath thumbnailPath follows
+# No folder is configured here, so this is the no_playlist_directory error envelope.
+expect_envelope folder    folder list
 # Resolved before the layout loads, so these answer even with no display.
 expect_envelope applied   apply --system "No Such Wallpaper" --dry-run
 expect_envelope applied   apply --system "Sonoma Graphic" --dry-run
@@ -171,6 +174,23 @@ case "$reported" in
         mkdir -p "$SCRATCH/folder"
         expect_envelope selection select set "$SCRATCH/chosen.png" "system:Sonoma"
         expect_envelope config    config set --dir "$SCRATCH/folder"
+        expect_envelope folder    folder list
+        # One real PNG in the folder; `folder list` must return exactly it, as a still.
+        printf '%s' 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==' \
+            | base64 -D > "$SCRATCH/folder/only.png"
+        if "$BIN" folder list --json 2>/dev/null | python3 -c '
+import sys, json, os
+d = json.load(sys.stdin)["folder"]
+want = os.path.realpath(sys.argv[1])
+assert [os.path.realpath(i["path"]) for i in d["images"]] == [want], d
+assert d["images"][0]["wallpaperKind"] == "static" and d["images"][0]["follows"] is None, d
+assert {"directory", "recursive", "images"} <= set(d), d
+' "$SCRATCH/folder/only.png" 2>/dev/null; then
+            echo "  ok        folder list contents ok"
+        else
+            echo "  FAIL      folder list --json should return exactly the one PNG"
+            fails=$((fails + 1))
+        fi
         expect_envelope selection select folder
         expect_envelope config    pause
         expect_envelope config    resume

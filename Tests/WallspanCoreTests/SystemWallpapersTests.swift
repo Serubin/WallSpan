@@ -31,10 +31,14 @@ final class SystemWallpapersTests: XCTestCase {
         try Data(contents.utf8).write(to: url)
     }
 
-    private func madesktop(_ id: String, dynamic: Bool = false, assetID: String? = nil) throws {
+    private func madesktop(
+        _ id: String, dynamic: Bool = false, solar: Bool = false, assetID: String? = nil,
+        thumbnailPath: String? = nil
+    ) throws {
         let plist: [String: Any] = [
-            "mobileAssetID": assetID ?? id, "isDynamic": dynamic, "isSolar": false,
-            "thumbnailPath": pictures.appendingPathComponent(".thumbnails/\(id).heic").path,
+            "mobileAssetID": assetID ?? id, "isDynamic": dynamic, "isSolar": solar,
+            "thumbnailPath": thumbnailPath
+                ?? pictures.appendingPathComponent(".thumbnails/\(id).heic").path,
         ]
         let data = try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
         try data.write(to: pictures.appendingPathComponent("\(id).madesktop"))
@@ -418,5 +422,114 @@ final class SystemWallpapersTests: XCTestCase {
             }
             XCTAssertTrue(e.description.contains("video"))
         }
+    }
+
+    // MARK: - previews and what a wallpaper follows
+
+    private func catalogued(_ name: String) throws -> SystemWallpaper {
+        try XCTUnwrap(SystemWallpapers.catalogue(desktopPictures: pictures, downloads: downloads)
+            .first { $0.name == name })
+    }
+
+    func testSolarDescriptorFollowsTimeAndOtherDynamicFollowsAppearance() throws {
+        try madesktop("Big Sur", dynamic: true, solar: true)
+        try madesktop("Iridescence", dynamic: true)
+        try madesktop("Plain")
+        XCTAssertEqual(try catalogued("Big Sur").follows, .time)
+        XCTAssertEqual(try catalogued("Iridescence").follows, .appearance)
+        XCTAssertNil(try catalogued("Plain").follows)
+        XCTAssertEqual(try catalogued("Big Sur").kind, .dynamic)
+    }
+
+    func testSolarAloneMakesADescriptorDynamic() throws {
+        try madesktop("Solar Only", dynamic: false, solar: true)
+        let w = try catalogued("Solar Only")
+        XCTAssertEqual(w.kind, .dynamic)
+        XCTAssertEqual(w.follows, .time)
+    }
+
+    func testDescriptorThumbnailPathIsUsed() throws {
+        try madesktop("Big Sur", dynamic: true)
+        try file(".thumbnails/Big Sur.heic")
+        XCTAssertEqual(try catalogued("Big Sur").thumbnailPath?.lastPathComponent, "Big Sur.heic")
+    }
+
+    func testBundledHEICFindsItsThumbnailByName() throws {
+        try file("Sonoma.heic")
+        try file(".thumbnails/Sonoma.heic")
+        let w = try catalogued("Sonoma")
+        XCTAssertEqual(w.thumbnailPath, pictures.appendingPathComponent(".thumbnails/Sonoma.heic"))
+    }
+
+    func testDescriptorWithAMissingThumbnailFallsBackToTheNamedOne() throws {
+        try madesktop("Chroma Blue", thumbnailPath: "/nowhere/Chroma Blue.heic")
+        try file(".thumbnails/Chroma Blue.heic")
+        XCTAssertNotNil(try catalogued("Chroma Blue").thumbnailPath)
+    }
+
+    func testDotWallpapersEntryFindsItsThumbnailPNGBesideIt() throws {
+        try file(".wallpapers/Sonoma Horizon/Sonoma Horizon.heic")
+        try file(".wallpapers/Sonoma Horizon/Sonoma Horizon Thumbnail.png")
+        XCTAssertEqual(
+            try catalogued("Sonoma Horizon").thumbnailPath?.lastPathComponent,
+            "Sonoma Horizon Thumbnail.png")
+    }
+
+    func testMissingThumbnailIsNil() throws {
+        try file("Sonoma.heic")
+        XCTAssertNil(try catalogued("Sonoma").thumbnailPath)
+    }
+
+    func testThumbnailLinkLeadingOutsideDesktopPicturesIsRejected() throws {
+        let secret = root.appendingPathComponent("outside.png")
+        try Data("x".utf8).write(to: secret)
+        let thumbs = pictures.appendingPathComponent(".thumbnails", isDirectory: true)
+        try FileManager.default.createDirectory(at: thumbs, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(
+            at: thumbs.appendingPathComponent("Sonoma.heic"), withDestinationURL: secret)
+        try file("Sonoma.heic")
+        XCTAssertNil(try catalogued("Sonoma").thumbnailPath)
+    }
+
+    func testDescriptorThumbnailPointingOutsideDesktopPicturesIsRejected() throws {
+        let outside = root.appendingPathComponent("outside.png")
+        try Data("x".utf8).write(to: outside)
+        try madesktop("Big Sur", dynamic: true, thumbnailPath: outside.path)
+        XCTAssertNil(try catalogued("Big Sur").thumbnailPath)
+    }
+
+    func testRelativeDescriptorThumbnailPathIsIgnored() throws {
+        try madesktop("Big Sur", dynamic: true, thumbnailPath: "../outside.png")
+        try file("../outside.png")
+        XCTAssertNil(try catalogued("Big Sur").thumbnailPath)
+    }
+
+    func testSiblingFolderWithTheSamePrefixIsNotInsideDesktopPictures() throws {
+        let sibling = root.appendingPathComponent("Desktop Pictures Evil", isDirectory: true)
+        try FileManager.default.createDirectory(at: sibling, withIntermediateDirectories: true)
+        let png = sibling.appendingPathComponent("t.png")
+        try Data("x".utf8).write(to: png)
+        try madesktop("Big Sur", dynamic: true, thumbnailPath: png.path)
+        XCTAssertNil(try catalogued("Big Sur").thumbnailPath)
+    }
+
+    func testBundledDynamicHEICTakesFollowsFromItsTags() throws {
+        try file("Sonoma.heic")
+        let bytes = try validHEIC
+        try bytes.write(to: pictures.appendingPathComponent("Sonoma.heic"))
+        let w = try catalogued("Sonoma")
+        XCTAssertEqual(w.kind, .dynamic)
+        XCTAssertEqual(w.follows, .time)
+    }
+
+    func testReportCarriesThumbnailAndFollowsAndNullsAreExplicit() throws {
+        let thumb = URL(fileURLWithPath: "/System/Library/Desktop Pictures/.thumbnails/A.heic")
+        let obj = try reportObject(SystemWallpaper(
+            name: "A", kind: .dynamic, path: nil, thumbnailPath: thumb, follows: .time))
+        XCTAssertEqual(obj["thumbnailPath"] as? String, thumb.path)
+        XCTAssertEqual(obj["follows"] as? String, "time")
+        let bare = try reportObject(SystemWallpaper(name: "B", kind: .still, path: nil))
+        XCTAssertTrue(bare["thumbnailPath"] is NSNull)
+        XCTAssertTrue(bare["follows"] is NSNull)
     }
 }

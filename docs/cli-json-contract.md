@@ -98,6 +98,7 @@ a feature arrived.
 | `apply <img> [--dry-run] --json` | `applied` | Per-display PNG paths and cache hits. A dynamic wallpaper gets HEIC paths; see below. |
 | `apply --system <name> [--dry-run] --json` | `applied` | The same, for a macOS wallpaper looked up by name. |
 | `system list --json` | `systemWallpapers` | The macOS wallpapers on this Mac. See below. |
+| `folder list --json` | `folder` | The images in the configured folder. See below. |
 | `restore --json` | `restored` | Plus `skipped`, for saved displays not attached now. |
 | `agent status\|install\|uninstall --json` | `agent` | `program` is the binary the plist launches. |
 
@@ -189,13 +190,36 @@ and sets `lastError`. A front-end feature-detects `select` in `version`'s `comma
 - `tags` — the `apple_desktop` tags kept: any of `apr` (Light/Dark), `h24` (time of day) and
   `solar` (sun position). Empty for a still.
 
-`systemWallpapers` is an array of `{name, kind, local, path, source, downloadPath}`. `kind` is
+`systemWallpapers` is an array of
+`{name, kind, local, path, source, downloadPath, thumbnailPath, follows}`. `kind` is
 `dynamic`, `static` or `video`; only the first two can be applied. `local` is false when the
 wallpaper has not been downloaded, and `path` and `source` are then `null`; every key is
 always present. `source` is `bundled` (under `/System`), `macos` or `wallspan`. `downloadPath`
 is the file the app writes to download the wallpaper, or `null` when it has none (bundled
 and video wallpapers). A caller that ignores `kind` and `source` values it does not know
 stays correct. `apply --system` takes `name`.
+
+`thumbnailPath` is a small preview of the wallpaper, or `null` when macOS has none (the video
+wallpapers, for one). It is always a file whose real path is inside
+`/System/Library/Desktop Pictures/`, and a link leading out of it counts as no preview. The
+CLI takes the first that exists of the descriptor's own `thumbnailPath`,
+`.thumbnails/<name>.heic`, and `<name> Thumbnail.png` beside a `.wallpapers/` entry. It is
+there for a wallpaper that has not been downloaded too. `follows` is `time` when a dynamic
+wallpaper changes with the time of day, `appearance` when it changes with Light and Dark
+mode, and `null` for a still or a video. A `.madesktop` descriptor with `isSolar` is `time`
+and any other dynamic one is `appearance`; a bundled dynamic HEIC without a descriptor is
+read from its own `apple_desktop` tags, where `h24` or `solar` is `time` and `apr` alone is
+`appearance`.
+
+### The folder
+
+`folder list --json` is `{"folder": {directory, recursive, images[]}}`, where `images` is what
+the cycler would walk: the playlist scan of the configured folder, with the configured
+`recursive` setting, in path order. Each image is `{path, wallpaperKind, follows}` with
+`wallpaperKind` `dynamic` or `static` and `follows` as above, every key always present.
+Only metadata is read. With no folder configured it fails with `no_playlist_directory`; a
+folder that cannot be read fails with `playlist_unreadable`. An empty folder is an empty
+`images`, not an error. A caller feature-detects `folder` in `version`'s `commands`.
 
 A downloaded wallpaper is `<mobileAssetID>.heic` in one of two folders. The app writes
 `~/Library/Application Support/wallspan/system-wallpapers/`; the CLI only reads it and never

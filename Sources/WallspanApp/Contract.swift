@@ -112,9 +112,36 @@ enum Contract {
         var nextAt: Date?
         var position: String?
         var lastError: String?
+        /// `folder` or `selection`: what the running cycler draws from. An older CLI has no
+        /// chosen list, so the default is the folder.
+        var source: String
+        var selectionCount: Int
+        var selectionError: String?
+        /// Chosen wallpapers the cycler could not use on its last advance.
+        var skipped: [Skipped]
+
+        struct Skipped: Decodable, Equatable {
+            var entry: String
+            var problem: String
+
+            init(entry: String, problem: String) {
+                self.entry = entry
+                self.problem = problem
+            }
+
+            init(from decoder: Decoder) throws {
+                let c = try decoder.container(keyedBy: AnyKey.self)
+                entry = c.or("entry", "")
+                problem = c.or("problem", "")
+            }
+        }
 
         init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: AnyKey.self)
+            source = c.or("source", "folder")
+            selectionCount = c.or("selectionCount", 0)
+            selectionError = c.opt("selectionError")
+            skipped = c.or("skipped", [])
             running = c.or("running", false)
             pid = c.opt("pid")
             paused = c.or("paused", false)
@@ -176,15 +203,22 @@ enum Contract {
         var path: String?
         var source: String?
         var downloadPath: String?
+        /// A small preview inside macOS's Desktop Pictures; nil from an older CLI.
+        var thumbnailPath: String?
+        /// `time` or `appearance` for a dynamic wallpaper; nil for a still or an older CLI.
+        var follows: String?
 
         init(name: String, kind: String, local: Bool, path: String? = nil,
-             source: String? = nil, downloadPath: String? = nil) {
+             source: String? = nil, downloadPath: String? = nil,
+             thumbnailPath: String? = nil, follows: String? = nil) {
             self.name = name
             self.kind = kind
             self.local = local
             self.path = path
             self.source = source
             self.downloadPath = downloadPath
+            self.thumbnailPath = thumbnailPath
+            self.follows = follows
         }
 
         init(from decoder: Decoder) throws {
@@ -195,6 +229,96 @@ enum Contract {
             path = c.opt("path")
             source = c.opt("source")
             downloadPath = c.opt("downloadPath")
+            thumbnailPath = c.opt("thumbnailPath")
+            follows = c.opt("follows")
+        }
+    }
+
+    /// `select show`: the chosen list and what each entry resolves to now.
+    struct Selection: Decodable, Equatable {
+        struct Entry: Decodable, Equatable {
+            /// `system` or `file`; nil for an entry only a newer wallspan understands.
+            var kind: String?
+            var name: String?
+            var path: String?
+            var resolvedPath: String?
+            var wallpaperKind: String?
+            /// Nil when usable, else the contract error code naming why not.
+            var problem: String?
+
+            init(kind: String?, name: String? = nil, path: String? = nil,
+                 resolvedPath: String? = nil, wallpaperKind: String? = nil,
+                 problem: String? = nil) {
+                self.kind = kind
+                self.name = name
+                self.path = path
+                self.resolvedPath = resolvedPath
+                self.wallpaperKind = wallpaperKind
+                self.problem = problem
+            }
+
+            init(from decoder: Decoder) throws {
+                let c = try decoder.container(keyedBy: AnyKey.self)
+                kind = c.opt("kind")
+                name = c.opt("name")
+                path = c.opt("path")
+                resolvedPath = c.opt("resolvedPath")
+                wallpaperKind = c.opt("wallpaperKind")
+                problem = c.opt("problem")
+            }
+        }
+
+        var active: Bool
+        var entries: [Entry]
+
+        init(active: Bool, entries: [Entry]) {
+            self.active = active
+            self.entries = entries
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: AnyKey.self)
+            active = c.or("active", false)
+            entries = c.or("entries", [])
+        }
+    }
+
+    /// `folder list`: the images the cycler would walk in the configured folder.
+    struct Folder: Decodable, Equatable {
+        struct Image: Decodable, Equatable {
+            var path: String
+            var wallpaperKind: String
+            var follows: String?
+
+            init(path: String, wallpaperKind: String = "static", follows: String? = nil) {
+                self.path = path
+                self.wallpaperKind = wallpaperKind
+                self.follows = follows
+            }
+
+            init(from decoder: Decoder) throws {
+                let c = try decoder.container(keyedBy: AnyKey.self)
+                path = c.or("path", "")
+                wallpaperKind = c.or("wallpaperKind", "static")
+                follows = c.opt("follows")
+            }
+        }
+
+        var directory: String
+        var recursive: Bool
+        var images: [Image]
+
+        init(directory: String, recursive: Bool = false, images: [Image]) {
+            self.directory = directory
+            self.recursive = recursive
+            self.images = images
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: AnyKey.self)
+            directory = c.or("directory", "")
+            recursive = c.or("recursive", false)
+            images = c.or("images", [Image]()).filter { !$0.path.isEmpty }
         }
     }
 

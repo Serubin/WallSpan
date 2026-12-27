@@ -397,7 +397,7 @@ func cmdInfo() throws {
 let subcommands = [
     "info", "apply", "preview", "cycle", "verify-mapping", "selftest",
     "layout", "calibrate", "config", "agent", "restore", "status", "next",
-    "pause", "resume", "version", "help", "system", "select",
+    "pause", "resume", "version", "help", "system", "select", "folder",
 ]
 
 func cmdVersion() {
@@ -461,6 +461,26 @@ func cmdSystem() throws {
             ?? "  (not downloaded: pick it once in System Settings > Wallpaper)"
         print("\(w.name.padding(toLength: width, withPad: " ", startingAt: 0))  "
               + "\(w.kind.rawValue.padding(toLength: 7, withPad: " ", startingAt: 0))\(tail)")
+    }
+}
+
+// MARK: - folder
+
+func cmdFolder() throws {
+    guard args.positionals == ["list"] else { fail("usage: wallspan folder list [--json]") }
+    let config = ConfigStore.load()
+    guard let directory = config.directoryURL else {
+        fail("no playlist directory is set. Set one with `wallspan config set --dir <path>`.",
+             code: .noPlaylistDirectory)
+    }
+    let report = try Contract.FolderReport(scanning: directory, recursive: config.recursive)
+    if jsonMode { emit(report, as: "folder") }
+    print("\(report.directory)  (\(report.images.count) image\(report.images.count == 1 ? "" : "s")"
+          + "\(report.recursive ? ", including subfolders" : ""))")
+    for image in report.images {
+        let tail = image.follows.map { "  follows \($0)" } ?? ""
+        print("  \(image.wallpaperKind.padding(toLength: 7, withPad: " ", startingAt: 0))"
+              + "\(image.path)\(tail)")
     }
 }
 
@@ -2241,6 +2261,10 @@ func usage() {
           list. `select folder` goes back to the folder, which keeps its
           settings; the list is kept for next time. Video wallpapers are refused.
 
+      wallspan folder list
+          The images in the configured folder that `cycle` would walk, and so the
+          ones `select set` accepts from it. Reads metadata only.
+
     DRIVING A RUNNING CYCLER
       wallspan status
           What is on screen, whether anything is cycling, and when the next
@@ -2327,7 +2351,7 @@ func usage() {
 /// than emitting prose a caller cannot tell from a crash.
 let jsonCapable: Set<String> = [
     "info", "apply", "restore", "layout", "config", "agent",
-    "status", "next", "pause", "resume", "version", "calibrate", "system", "select",
+    "status", "next", "pause", "resume", "version", "calibrate", "system", "select", "folder",
 ]
 
 if jsonMode, !jsonCapable.contains(args.subcommand) {
@@ -2361,6 +2385,7 @@ do {
     case "calibrate":   try cmdCalibrate()
     case "system":      try cmdSystem()
     case "select":      try cmdSelect()
+    case "folder":      try cmdFolder()
     case "config":      try cmdConfig()
     case "agent":       try cmdAgent()
     case "restore":     try cmdRestore()
