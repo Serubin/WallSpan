@@ -261,10 +261,23 @@ extension Contract {
         /// True when the PNGs were written but the desktop was left alone.
         public var dryRun: Bool
         public var screens: [Screen]
+        /// A macOS dynamic wallpaper, so each `screens[].file` is a HEIC with `frameCount`
+        /// frames rather than a PNG.
+        public var dynamic: Bool
+        /// 1 for a still.
+        public var frameCount: Int
+        /// The `apple_desktop` tags kept: `apr`, `h24` and/or `solar`. Empty for a still.
+        public var tags: [String]
 
-        public init(image: URL, dryRun: Bool, results: [ApplyResult]) {
+        public init(
+            image: URL, dryRun: Bool, results: [ApplyResult],
+            dynamic: DynamicWallpaper.Info? = nil
+        ) {
             self.image = image.path
             self.dryRun = dryRun
+            self.dynamic = dynamic != nil
+            frameCount = dynamic?.frameCount ?? 1
+            tags = dynamic?.tagNames ?? []
             screens = results.map {
                 Screen(name: $0.display.name,
                        pixelWidth: $0.display.pixelWidth, pixelHeight: $0.display.pixelHeight,
@@ -317,6 +330,23 @@ extension Contract {
             programExists = installed.map {
                 FileManager.default.isExecutableFile(atPath: $0.path)
             } ?? false
+        }
+    }
+
+    /// One macOS wallpaper from `system list`.
+    public struct SystemWallpaperReport: Codable {
+        public var name: String
+        /// `dynamic`, `static` or `video`; only the first two can be applied.
+        public var kind: String
+        /// False when macOS has not downloaded it; `path` is then null.
+        public var local: Bool
+        public var path: String?
+
+        public init(_ w: SystemWallpaper) {
+            name = w.name
+            kind = w.kind.rawValue
+            local = w.isLocal
+            path = w.path?.path
         }
     }
 }

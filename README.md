@@ -22,6 +22,8 @@ dependencies, no subscription. The CLI never touches the network. The app only d
   each screen.
 - **Helps you align your monitors**, so the cursor crosses each seam where the picture
   does.
+- **Spans macOS dynamic wallpapers**, so each display keeps changing with the time of day
+  or Light/Dark.
 - **Cycles a folder** on an interval, in the background and across logins.
 
 ## Install
@@ -106,6 +108,8 @@ the app doesn't.
 wallspan info                                  # your displays, and how they're mapped
 wallspan preview img.jpg -o out.png            # see the crop without touching anything
 wallspan apply img.jpg                         # span it across every display
+wallspan system list                           # macOS's own wallpapers on this Mac
+wallspan apply --system "Sonoma"               # span one of them
 wallspan cycle ~/Pictures/Backgrounds --interval 15m
 wallspan restore                               # back to your wallpaper from before wallspan
 
@@ -114,6 +118,29 @@ wallspan next
 wallspan pause
 wallspan resume
 ```
+
+### Dynamic wallpapers
+
+A multi-frame HEIC that carries Apple's `apple_desktop` metadata (time of day, sun position
+or Light/Dark) is spanned as a dynamic wallpaper. `apply` and `cycle` both do this, with
+nothing to turn on. Each display gets its own HEIC with every frame cropped for that
+display, and the metadata is copied across, so macOS keeps switching frames by itself.
+`--dry-run` writes those files and prints their paths and the frame count.
+
+Anything else takes the usual PNG path, including a single-frame HEIC and a multi-frame one
+without that metadata. A dynamic file is decoded one frame at a time, but the encoder holds
+one display's crops until it finishes, so a 16-frame wallpaper uses about half a gigabyte
+while it renders. The first render takes a few seconds, and later ones come from the cache.
+`preview` shows frame 0 only. Sources over 32 frames are refused.
+
+`wallspan system list` shows the wallpapers macOS ships, and `wallspan apply --system NAME`
+spans one by name (case-insensitive). Most are not on disk until you have picked them once
+in System Settings > Wallpaper, which makes macOS download them. wallspan only looks at what
+is already there and never touches the network. Asking for one that has not been
+downloaded says so. Video wallpapers, such as Sonoma Graphic, are not supported.
+
+The wallpaper store is not edited: wallspan sets the per-display HEIC through the same
+call it uses for a PNG.
 
 ### Running unattended
 
@@ -221,6 +248,8 @@ and forks send nothing.
   each Space as you arrive, but a one-shot `wallspan apply` only reaches the current one.
   Setting a wallpaper costs macOS about 2.4s of CPU whatever the image, so cycling skips
   Spaces that already have it.
+- **Video wallpapers.** macOS's `.mov` wallpapers are reported as unsupported. Only still
+  images and dynamic HEICs are spanned.
 - **One `cycle` at a time.** A second one exits and names the pid holding the lock.
 - **The render cache never evicts.** It lives in
   `~/Library/Application Support/wallspan/rendered` and is safe to delete.

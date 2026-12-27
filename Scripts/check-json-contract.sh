@@ -98,6 +98,10 @@ expect_envelope agent     agent status
 expect_envelope status    status
 expect_envelope arrange   layout arrange --dry-run
 expect_envelope applied   apply /nonexistent.jpg
+expect_envelope systemWallpapers system list
+# Resolved before the layout loads, so these answer even with no display.
+expect_envelope applied   apply --system "No Such Wallpaper" --dry-run
+expect_envelope applied   apply --system "Sonoma Graphic" --dry-run
 # Nothing is cycling here, so this exercises the agent_not_running path.
 expect_envelope next      next
 # Error paths too: a caller cannot branch on a code it cannot parse.

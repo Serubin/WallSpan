@@ -128,6 +128,13 @@ func errorCode(for error: Error) -> JSONOutput.ErrorCode {
         return .internalError
     case is InstanceLock.LockError:
         return .alreadyRunning
+    case let e as WallpaperError:
+        switch e {
+        case .unsupported: return .unsupportedWallpaper
+        case .notDownloaded: return .systemWallpaperNotDownloaded
+        case .notFound: return .systemWallpaperNotFound
+        case .ambiguous: return .badArgument
+        }
     default:
         return .internalError
     }
@@ -267,11 +274,21 @@ func applyOnce(
     // parseable, so every commentary path below is off in JSON mode whatever the caller asked.
     let quiet = quiet || jsonMode
     var loaded: SourceImage?
-    let rendered = try WallpaperApplier.materialize(source: image, layout: layout) {
-        let (source, screens) = try renderSpan(image: image, layout: layout)
-        guard !screens.isEmpty else { throw ApplyError.pngEncodeFailed(image) }
-        loaded = source
-        return screens
+    let dynamic = try DynamicWallpaper.detect(image)
+    let rendered: [ApplyResult]
+    if let dynamic {
+        let target = decodeTarget(layout)
+        rendered = try WallpaperApplier.materializeDynamic(source: image, layout: layout) { entry, url in
+            try DynamicWallpaper.render(
+                source: image, info: dynamic, layout: layout, entry: entry, covering: target, to: url)
+        }
+    } else {
+        rendered = try WallpaperApplier.materialize(source: image, layout: layout) {
+            let (source, screens) = try renderSpan(image: image, layout: layout)
+            guard !screens.isEmpty else { throw ApplyError.pngEncodeFailed(image) }
+            loaded = source
+            return screens
+        }
     }
     var results = rendered
     if let wanted = displays {
@@ -286,6 +303,9 @@ func applyOnce(
     }
     if !quiet {
         if let loaded { print("  \(describe(loaded))") }
+        if let dynamic {
+            print("  dynamic HEIC: \(dynamic.frameCount) frames (\(dynamic.tagNames.joined(separator: ", ")))")
+        }
         for r in results {
             print("  \(r.display.name): \(r.display.pixelWidth)x\(r.display.pixelHeight)"
                   + " -> \(r.url.lastPathComponent)\(r.cached ? " (cached)" : "")")
@@ -324,7 +344,7 @@ func cmdInfo() throws {
 let subcommands = [
     "info", "apply", "preview", "cycle", "verify-mapping", "selftest",
     "layout", "calibrate", "config", "agent", "restore", "status", "next",
-    "pause", "resume", "version", "help",
+    "pause", "resume", "version", "help", "system",
 ]
 
 func cmdVersion() {
@@ -340,10 +360,21 @@ func cmdVersion() {
 }
 
 func cmdApply() throws {
-    guard let p = args.positionals.first else { fail("usage: wallspan apply <image> [--dry-run]") }
-    let image = expand(p)
+    let usage = "usage: wallspan apply <image> [--dry-run]  |  wallspan apply --system <name> [--dry-run]"
+    let image: URL
+    if args.has("system") || args.value("system") != nil {
+        guard let name = args.value("system"), args.positionals.isEmpty else { fail(usage) }
+        image = try SystemWallpapers.file(for: name)
+    } else {
+        guard let p = args.positionals.first else { fail(usage) }
+        image = expand(p)
+    }
     guard FileManager.default.fileExists(atPath: image.path) else {
         fail("no such file: \(image.path)", code: .noSuchFile)
+    }
+    if ImageLoader.isVideo(image) {
+        throw WallpaperError.unsupported(
+            "\(image.lastPathComponent) is a video; wallspan spans images, not video")
     }
     let layout = try PhysicalLayoutStore.current()
     if !jsonMode { print("applying \(image.lastPathComponent)") }
@@ -357,7 +388,22 @@ func cmdApply() throws {
     }
     let results = try applyOnce(image: image, layout: layout, dryRun: dryRun)
     if jsonMode {
-        emit(Contract.AppliedReport(image: image, dryRun: dryRun, results: results), as: "applied")
+        emit(Contract.AppliedReport(
+            image: image, dryRun: dryRun, results: results,
+            dynamic: try DynamicWallpaper.detect(image)
+        ), as: "applied")
+    }
+}
+
+func cmdSystem() throws {
+    guard args.positionals.first == "list" else { fail("usage: wallspan system list [--json]") }
+    let all = SystemWallpapers.catalogue()
+    if jsonMode { emit(all.map(Contract.SystemWallpaperReport.init), as: "systemWallpapers") }
+    let width = all.map(\.name.count).max() ?? 0
+    for w in all {
+        let state = w.isLocal ? "" : "  (not downloaded: pick it once in System Settings > Wallpaper)"
+        print("\(w.name.padding(toLength: width, withPad: " ", startingAt: 0))  "
+              + "\(w.kind.rawValue.padding(toLength: 7, withPad: " ", startingAt: 0))\(state)")
     }
 }
 
@@ -372,6 +418,10 @@ func cmdPreview() throws {
     }
     try WallpaperApplier.writePNG(preview, to: out)
     print("\(describe(source))")
+    if let dynamic = try DynamicWallpaper.detect(image) {
+        print("dynamic wallpaper (\(dynamic.frameCount) frames, \(dynamic.tagNames.joined(separator: ", "))): "
+              + "preview shows frame 0; apply keeps every frame")
+    }
     print("wrote \(out.path) (\(preview.width)x\(preview.height))")
     print("bright regions are what your panels show; dimmed regions are bezel gaps and dead space")
 }
@@ -1203,7 +1253,7 @@ final class Cycler {
             // Ask the desktop before paying for a set. Not recorded; see `alreadyShowing`.
             let needed = Set(stale.map(\.display))
             let displays = needed.subtracting(WallpaperApplier.alreadyShowing(
-                source: img, layout: self.layout, displays: needed
+                source: img, layout: self.layout, displays: needed, kind: OutputKind.of(img)
             ))
             guard !displays.isEmpty else {
                 if self.logSkips {
@@ -1609,7 +1659,17 @@ func usage() {
 
       wallspan apply <image> [--dry-run]
           Render per-display crops and set them as wallpaper. --dry-run writes the
-          PNGs and prints their paths without changing anything.
+          PNGs and prints their paths without changing anything. A macOS dynamic
+          wallpaper (a multi-frame HEIC with Apple's time-of-day, solar or
+          light/dark metadata) is written as one HEIC per display, every frame
+          cropped, so each display stays dynamic.
+
+      wallspan system list
+      wallspan apply --system <name> [--dry-run]
+          The macOS wallpapers on this Mac. One macOS has not downloaded yet is
+          marked, and applying it says so: pick it once in System Settings >
+          Wallpaper. Nothing is ever downloaded, and video wallpapers (.mov) are
+          not supported.
 
       wallspan cycle [directory] [--interval 15m] [--idle-defer 5s|off]
                      [--shuffle|--sequential] [--recursive|--no-recursive] [--verbose]
@@ -1705,7 +1765,7 @@ func usage() {
 /// than emitting prose a caller cannot tell from a crash.
 let jsonCapable: Set<String> = [
     "info", "apply", "restore", "layout", "config", "agent",
-    "status", "next", "pause", "resume", "version", "calibrate",
+    "status", "next", "pause", "resume", "version", "calibrate", "system",
 ]
 
 if jsonMode, !jsonCapable.contains(args.subcommand) {
@@ -1723,6 +1783,7 @@ do {
     case "selftest":    try cmdSelfTest()
     case "layout":      try cmdLayout()
     case "calibrate":   try cmdCalibrate()
+    case "system":      try cmdSystem()
     case "config":      try cmdConfig()
     case "agent":       try cmdAgent()
     case "restore":     try cmdRestore()

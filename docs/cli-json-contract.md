@@ -92,7 +92,9 @@ a feature arrived.
 | `status --json` | `status` | Everything a status display needs. See below. |
 | `pause --json` / `resume --json` | `config` | |
 | `next --json` | `next` | `{pid, signal}`. The effect is async — poll `status` for it. |
-| `apply <img> [--dry-run] --json` | `applied` | Per-display PNG paths and cache hits. |
+| `apply <img> [--dry-run] --json` | `applied` | Per-display PNG paths and cache hits. A dynamic wallpaper gets HEIC paths; see below. |
+| `apply --system <name> [--dry-run] --json` | `applied` | The same, for a macOS wallpaper looked up by name. |
+| `system list --json` | `systemWallpapers` | The macOS wallpapers on this Mac. See below. |
 | `restore --json` | `restored` | Plus `skipped`, for saved displays not attached now. |
 | `agent status\|install\|uninstall --json` | `agent` | `program` is the binary the plist launches. |
 
@@ -118,6 +120,25 @@ countdown for a cycler that died an hour ago.
 - `lastError` — why the last tick failed, cleared by the next one that succeeds. This is how
   an unreadable playlist directory reaches a UI at all: the agent runs under launchd and
   cannot raise a TCC prompt, so without this the folder just appears to do nothing.
+
+### Dynamic wallpapers
+
+`applied` carries three fields for them, all additive:
+
+- `dynamic` — the source was a macOS dynamic wallpaper, so each `screens[].file` is a HEIC
+  holding `frameCount` frames instead of a PNG. `false` and a `frameCount` of 1 for a
+  still. Read the extension of `file` only for display; branch on `dynamic`.
+- `frameCount` — frames in each output file.
+- `tags` — the `apple_desktop` tags kept: any of `apr` (Light/Dark), `h24` (time of day) and
+  `solar` (sun position). Empty for a still.
+
+`systemWallpapers` is an array of `{name, kind, local, path}`. `kind` is `dynamic`, `static`
+or `video`; only the first two can be applied. `local` is false when macOS has not
+downloaded the wallpaper, and `path` is then `null`. A caller that ignores `kind` values it
+does not know stays correct. `apply --system` takes `name`.
+
+Both additions leave `schema` at 1. A caller feature-detects `system` in
+`version`'s `commands`.
 
 ### Pause and next
 
@@ -180,6 +201,9 @@ Codes are stable; `message` is not — never parse it.
 | `agent_not_running` | the LaunchAgent is not loaded |
 | `already_running` | another `cycle` holds the lock |
 | `render_failed` | decode or render failed |
+| `unsupported_wallpaper` | a video wallpaper, or a dynamic one over the 32-frame limit |
+| `system_wallpaper_not_downloaded` | a macOS wallpaper that is not on disk yet; the user picks it once in System Settings > Wallpaper |
+| `system_wallpaper_not_found` | no macOS wallpaper has that name |
 | `internal_error` | anything else — show `message`, do not branch on it |
 
 ## Checking it

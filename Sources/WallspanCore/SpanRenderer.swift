@@ -99,21 +99,41 @@ public enum SpanRenderer {
 
         let space = renderSpace(for: source)
         return layout.entries.compactMap { entry in
-            let (display, p) = (entry.display, entry.placement)
-            guard let ctx = context(pixelWidth: display.pixelWidth,
-                                    pixelHeight: display.pixelHeight, colorSpace: space)
-            else { return nil }
-            ctx.interpolationQuality = .high
-
-            var effective = placedMM
-            if debugOffset != .zero, p.uuid != firstUUID {
-                effective = placedMM.offsetBy(dx: -debugOffset.x, dy: -debugOffset.y)
-            }
-            ctx.draw(source, in: drawRect(placedMM: effective, display: display, placement: p))
-
-            guard let out = ctx.makeImage() else { return nil }
-            return RenderedScreen(display: display, placement: p, image: out)
+            renderScreen(source: source, placedMM: placedMM, entry: entry, space: space,
+                         debugOffset: debugOffset, firstUUID: firstUUID)
         }
+    }
+
+    /// One display's crop of `source`, for callers that render a display at a time.
+    public static func render(
+        source: CGImage, layout: PhysicalLayout,
+        entry: (display: DisplayInfo, placement: Placement)
+    ) -> RenderedScreen? {
+        let srcSize = CGSize(width: source.width, height: source.height)
+        return renderScreen(
+            source: source, placedMM: placement(source: srcSize, union: layout.unionMM),
+            entry: entry, space: renderSpace(for: source), debugOffset: .zero, firstUUID: nil)
+    }
+
+    private static func renderScreen(
+        source: CGImage, placedMM: CGRect,
+        entry: (display: DisplayInfo, placement: Placement),
+        space: CGColorSpace, debugOffset: CGPoint, firstUUID: String?
+    ) -> RenderedScreen? {
+        let (display, p) = (entry.display, entry.placement)
+        guard let ctx = context(pixelWidth: display.pixelWidth,
+                                pixelHeight: display.pixelHeight, colorSpace: space)
+        else { return nil }
+        ctx.interpolationQuality = .high
+
+        var effective = placedMM
+        if debugOffset != .zero, p.uuid != firstUUID {
+            effective = placedMM.offsetBy(dx: -debugOffset.x, dy: -debugOffset.y)
+        }
+        ctx.draw(source, in: drawRect(placedMM: effective, display: display, placement: p))
+
+        guard let out = ctx.makeImage() else { return nil }
+        return RenderedScreen(display: display, placement: p, image: out)
     }
 
     /// Renders the physical union with each panel outlined and everything the panels do

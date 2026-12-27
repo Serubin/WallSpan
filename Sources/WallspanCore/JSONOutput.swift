@@ -30,6 +30,11 @@ public enum JSONOutput {
         case agentNotRunning = "agent_not_running"
         case alreadyRunning = "already_running"
         case renderFailed = "render_failed"
+        /// A video wallpaper, or a dynamic one over the frame limit.
+        case unsupportedWallpaper = "unsupported_wallpaper"
+        /// A macOS wallpaper that exists but has not been downloaded yet.
+        case systemWallpaperNotDownloaded = "system_wallpaper_not_downloaded"
+        case systemWallpaperNotFound = "system_wallpaper_not_found"
         case internalError = "internal_error"
     }
 
