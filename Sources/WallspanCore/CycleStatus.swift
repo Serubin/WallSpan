@@ -9,6 +9,9 @@ import Foundation
 /// `restore` needs, and a status feed would rewrite it ~96 times a day.
 public struct CycleStatus: Codable {
     public var currentImage: String?
+    /// The chosen-list key of what is on screen (`system:<name>` or `file:<path>`, as in
+    /// `skipped[].entry`); nil when the folder supplied it or a writer that predates the key did.
+    public var currentEntry: String?
     public var appliedAt: Date?
     /// "12/40" — position within the current pass, for a front-end that shows progress.
     public var position: String?
@@ -49,6 +52,7 @@ public struct CycleStatus: Codable {
 
     public init(
         currentImage: String? = nil,
+        currentEntry: String? = nil,
         appliedAt: Date? = nil,
         position: String? = nil,
         lastError: String? = nil,
@@ -57,12 +61,47 @@ public struct CycleStatus: Codable {
         updatedAt: Date = Date()
     ) {
         self.currentImage = currentImage
+        self.currentEntry = currentEntry
         self.appliedAt = appliedAt
         self.position = position
         self.lastError = lastError
         self.intervalSeconds = intervalSeconds
         self.deferredSince = deferredSince
         self.updatedAt = updatedAt
+    }
+}
+
+extension CycleStatus {
+    /// Sets the four fields that describe what is on screen together, so none goes stale.
+    public mutating func recordApplied(image: String, entry: String?, position: String?, at: Date?) {
+        currentImage = image
+        currentEntry = entry
+        self.position = position
+        appliedAt = at
+    }
+
+    /// What a one-shot `apply` writes to status, or nil when it must write nothing: on a dry
+    /// run, or while a cycler runs, since that one re-asserts its own image on Space changes.
+    /// Position and `lastError` are cleared so a dead cycler's progress does not sit under the new name.
+    public static func afterApply(
+        _ status: CycleStatus, image: String, entry: String?, dryRun: Bool, cyclerRunning: Bool,
+        at: Date = Date()
+    ) -> CycleStatus? {
+        guard !dryRun, !cyclerRunning else { return nil }
+        var next = status
+        next.recordApplied(image: image, entry: entry, position: nil, at: at)
+        next.lastError = nil
+        return next
+    }
+
+    /// The name a front-end shows for what is on screen: the built-in's name from a
+    /// `system:` entry, else the image's basename. Duplicated in the app, which cannot link Core.
+    public static func displayName(image: String, entry: String?) -> String {
+        let prefix = "system:"
+        if let entry, entry.hasPrefix(prefix), entry.count > prefix.count {
+            return String(entry.dropFirst(prefix.count))
+        }
+        return (image as NSString).lastPathComponent
     }
 }
 

@@ -101,6 +101,9 @@ The line above the button says what will happen before you do.
   wallspan, or resume it from a pause. If a `wallspan cycle` is running in a terminal, Apply
   writes the list for it to pick up and does not start a second cycler; a terminal started
   as `wallspan cycle <folder>` keeps cycling that folder, and the window says so.
+- The menu header names the wallpaper on screen: a built-in by its name (not the downloaded
+  file's ID), a file by its filename. It keeps the name across restarts, and goes back to
+  the folder's image names when cycling returns to the folder.
 - Previews are decoded at preview size, off the main thread, so a large folder stays
   responsive. Tiles, ticks, **Download** and **Cancel** are all reachable by keyboard and
   VoiceOver: arrow keys move between tiles, Space ticks one, Return applies.

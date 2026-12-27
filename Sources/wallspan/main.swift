@@ -423,9 +423,13 @@ func cmdVersion() {
 func cmdApply() throws {
     let usage = "usage: wallspan apply <image|file.madesktop> [--dry-run]  |  wallspan apply --system <name> [--dry-run]"
     var image: URL
+    // The canonical built-in name, never the text typed, so it matches a chosen-list key.
+    var entry: String?
     if args.has("system") || args.value("system") != nil {
         guard let name = args.value("system"), args.positionals.isEmpty else { fail(usage) }
-        image = try SystemWallpapers.file(for: name)
+        let found = try SystemWallpapers.wallpaperAndFile(for: name)
+        image = found.file
+        entry = "system:\(found.wallpaper.name)"
     } else {
         guard let p = args.positionals.first else { fail(usage) }
         image = expand(p)
@@ -434,7 +438,9 @@ func cmdApply() throws {
         fail("no such file: \(image.path)", code: .noSuchFile)
     }
     if SystemWallpapers.isDescriptor(image) {
-        image = try SystemWallpapers.file(forDescriptor: image)
+        let found = try SystemWallpapers.wallpaperAndFile(forDescriptor: image)
+        image = found.file
+        entry = "system:\(found.wallpaper.name)"
     }
     if ImageLoader.isVideo(image) {
         throw WallpaperError.unsupported(
@@ -449,6 +455,12 @@ func cmdApply() throws {
     let results = try applyOnce(
         image: image, layout: layout, dryRun: dryRun,
         beforeCommit: dryRun ? nil : saveOriginalIfNeeded)
+    if let recorded = CycleStatus.afterApply(
+        StatusStore.load(), image: image.path, entry: entry, dryRun: dryRun,
+        cyclerRunning: InstanceLock.holder() != nil
+    ) {
+        StatusStore.save(recorded)
+    }
     if jsonMode {
         emit(Contract.AppliedReport(
             image: image, dryRun: dryRun, results: results,
@@ -1285,8 +1297,7 @@ final class Cycler {
         drawn.drew(layout.fingerprint)
         print("[\(timestamp())] holding \(key): already on screen")
         var status = StatusStore.load()
-        status.currentImage = url.path
-        status.position = "1/1"
+        status.recordApplied(image: url.path, entry: key, position: "1/1", at: status.appliedAt)
         status.lastError = selectionError
         StatusStore.save(status)
         return true
@@ -1618,15 +1629,14 @@ final class Cycler {
                 }
             }
             var status = StatusStore.load()
-            status.position = position
             status.intervalSeconds = interval
             if let failure {
                 // The desktop still shows whatever last succeeded, so currentImage and
                 // appliedAt keep pointing at that rather than at the image that failed.
+                status.position = position
                 status.lastError = failure
             } else {
-                status.currentImage = image.path
-                status.appliedAt = Date()
+                status.recordApplied(image: image.path, entry: key, position: position, at: Date())
                 status.lastError = selectionError
             }
             StatusStore.save(status)
@@ -2208,13 +2218,13 @@ func cmdStatus() throws {
     }
     if let image = report.currentImage {
         let pos = report.position.map { "  \($0)" } ?? ""
-        print("current   : \(URL(fileURLWithPath: image).lastPathComponent)\(pos)")
+        print("current   : \(CycleStatus.displayName(image: image, entry: report.currentEntry))\(pos)")
     }
     if let at = report.appliedAt { print("applied   : \(relative(at))") }
     if let next = report.nextAt {
         print("next      : \(relative(next))")
     } else if report.running, cycleStatus.holding == true, let image = report.currentImage {
-        print("holding   : \(URL(fileURLWithPath: image).lastPathComponent)")
+        print("holding   : \(CycleStatus.displayName(image: image, entry: report.currentEntry))")
     }
     for item in report.skipped { print("skipped   : \(item.entry) (\(item.problem))") }
     // Without this the line above reads as overdue for the whole wait, which is the

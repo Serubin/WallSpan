@@ -581,7 +581,8 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         thumb.layer?.masksToBounds = true
         container.addSubview(thumb)
 
-        let name = NSTextField(labelWithString: url.lastPathComponent)
+        let name = NSTextField(labelWithString: HeaderTitle.title(
+            currentImage: path, currentEntry: status.currentEntry))
         name.frame = NSRect(x: 84, y: 26, width: 186, height: 16)
         name.font = .menuFont(ofSize: 13)
         name.lineBreakMode = .byTruncatingMiddle

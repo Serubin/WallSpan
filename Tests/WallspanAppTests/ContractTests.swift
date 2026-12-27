@@ -192,8 +192,14 @@ final class ContractTests: XCTestCase {
         XCTAssertFalse(folder.recursive)
     }
 
+    func testStatusParsesCurrentEntry() throws {
+        let body = #"{"schema":1,"status":{"currentImage":"/d/a.heic","currentEntry":"system:Sonoma"}}"#
+        let s = try XCTUnwrap(envelope(Contract.Status.self, key: "status", body).payload)
+        XCTAssertEqual(s.currentEntry, "system:Sonoma")
+    }
+
     func testOlderAndNewerCLIShapesDecodeTheSame() throws {
-        let statusNulls = ["pid", "playlistDirectory", "imageCount", "currentImage", "appliedAt",
+        let statusNulls = ["pid", "playlistDirectory", "imageCount", "currentImage", "currentEntry", "appliedAt",
                            "nextAt", "position", "lastError", "deferredSince", "selectionError"]
         let newerStatus = "{" + statusNulls.map { "\"\($0)\":null" }.joined(separator: ",") + "}"
         let newerConfig = #"{"playlistDirectory":null,"imageCount":null,"selectionError":null}"#
@@ -207,7 +213,7 @@ final class ContractTests: XCTestCase {
             XCTAssertEqual(s.source, "folder")
             XCTAssertTrue(s.skipped.isEmpty)
             XCTAssertNil(s.pid); XCTAssertNil(s.nextAt); XCTAssertNil(s.appliedAt)
-            XCTAssertNil(s.currentImage); XCTAssertNil(s.position); XCTAssertNil(s.lastError)
+            XCTAssertNil(s.currentImage); XCTAssertNil(s.currentEntry); XCTAssertNil(s.position); XCTAssertNil(s.lastError)
             XCTAssertNil(s.playlistDirectory); XCTAssertNil(s.imageCount)
             XCTAssertNil(s.selectionError)
         }

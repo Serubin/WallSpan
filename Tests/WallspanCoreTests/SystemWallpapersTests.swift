@@ -368,6 +368,19 @@ final class SystemWallpapersTests: XCTestCase {
         }
     }
 
+    func testResolvedSiblingsReturnTheCanonicalCatalogueName() throws {
+        try file("Sonoma.heic")
+        let byName = try SystemWallpapers.wallpaperAndFile(
+            for: "sonoma", desktopPictures: pictures, downloads: downloads)
+        XCTAssertEqual(byName.wallpaper.name, "Sonoma")
+        XCTAssertEqual(byName.file.lastPathComponent, "Sonoma.heic")
+        let byDescriptor = try SystemWallpapers.wallpaperAndFile(
+            forDescriptor: root.appendingPathComponent("sonoma.madesktop"),
+            desktopPictures: pictures, downloads: downloads)
+        XCTAssertEqual(byDescriptor.wallpaper.name, "Sonoma")
+        XCTAssertEqual(byDescriptor.file, byName.file)
+    }
+
     func testIsDescriptorMatchesTheExtensionCaseInsensitively() {
         XCTAssertTrue(SystemWallpapers.isDescriptor(URL(fileURLWithPath: "/x/A.MADESKTOP")))
         XCTAssertTrue(SystemWallpapers.isDescriptor(URL(fileURLWithPath: "/x/A.madesktop")))

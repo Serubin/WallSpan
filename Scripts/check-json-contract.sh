@@ -120,7 +120,7 @@ expect_envelope status    status
 expect_fields config "config show" playlistDirectory intervalSeconds shuffle recursive paused \
     imageCount configPath source selectionCount selectionError
 expect_fields status "status" running pid paused intervalSeconds playlistDirectory imageCount \
-    currentImage appliedAt nextAt position lastError deferredSince source selectionCount \
+    currentImage currentEntry appliedAt nextAt position lastError deferredSince source selectionCount \
     selectionError skipped
 expect_fields agent "agent status" label plistPath plistExists loaded pid logPath program \
     programExists
