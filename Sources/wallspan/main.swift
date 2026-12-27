@@ -260,10 +260,13 @@ func describe(_ source: SourceImage) -> String {
     return String(format: "source %.0fx%.0f (%.0f MP), decoded at native", n.width, n.height, mp)
 }
 
-/// Captured once so `restore` always returns to the pre-wallspan desktop.
-func snapshotOriginalIfNeeded(_ state: inout WallspanState) {
-    guard state.originalWallpaper == nil else { return }
-    state.originalWallpaper = WallpaperApplier.currentWallpapers()
+/// Captured once so `restore` always returns to the pre-wallspan desktop. A save error is
+/// fatal: the desktop must not change without a restore point.
+func saveOriginalIfNeeded() throws {
+    var state = StateStore.load()
+    if state.captureOriginalIfNeeded(WallpaperApplier.currentWallpapers) {
+        try StateStore.save(state)
+    }
 }
 
 /// What the render step produced: the files, plus what the commit step prints about them.
@@ -373,14 +376,15 @@ func commitStep(
     return results
 }
 
-/// Renders and applies one image, back to back. Deliberately does NOT touch persisted state:
-/// the caller owns it, so there is exactly one load/save per operation.
+/// Renders and applies one image, back to back. Writes no state itself: the caller owns it,
+/// and `beforeCommit` is where it writes once render has succeeded and before the desktop changes.
 @discardableResult
 func applyOnce(
     image: URL, layout: PhysicalLayout, dryRun: Bool, quiet: Bool = false,
-    displays: Set<String>? = nil
+    displays: Set<String>? = nil, beforeCommit: (() throws -> Void)? = nil
 ) throws -> [ApplyResult] {
     let set = try renderStep(image: image, layout: layout)
+    try beforeCommit?()
     return try commitStep(set, layout: layout, dryRun: dryRun, quiet: quiet, displays: displays)
 }
 
@@ -440,15 +444,11 @@ func cmdApply() throws {
     if !jsonMode { print("applying \(image.lastPathComponent)") }
 
     let dryRun = args.has("dry-run")
-    if !dryRun {
-        // Snapshot before changing anything, so `restore` has somewhere to go back to.
-        var state = StateStore.load()
-        snapshotOriginalIfNeeded(&state)
-        try StateStore.save(state)
-    }
     // Render children lead their own process groups, so a signal to this process alone must end them.
     stopSignals = RenderSignals.install([SIGTERM, SIGINT, SIGHUP]) { exit(128 + $0) }
-    let results = try applyOnce(image: image, layout: layout, dryRun: dryRun)
+    let results = try applyOnce(
+        image: image, layout: layout, dryRun: dryRun,
+        beforeCommit: dryRun ? nil : saveOriginalIfNeeded)
     if jsonMode {
         emit(Contract.AppliedReport(
             image: image, dryRun: dryRun, results: results,
@@ -792,12 +792,10 @@ func cmdCalibrate() throws {
     let dryRun = args.has("dry-run")
     if dryRun {
         if !jsonMode { print("  source -> \(src.path)") }
-    } else {
-        var state = StateStore.load()
-        snapshotOriginalIfNeeded(&state)
-        try StateStore.save(state)
     }
-    try applyOnce(image: src, layout: layout, dryRun: dryRun)
+    try applyOnce(
+        image: src, layout: layout, dryRun: dryRun,
+        beforeCommit: dryRun ? nil : saveOriginalIfNeeded)
     // The layout, not an acknowledgement: a caller adjusting in a loop wants the gaps the
     // pattern it is looking at was drawn for.
     if jsonMode { emit(Contract.LayoutReport(layout), as: "layout") }
@@ -1606,8 +1604,7 @@ final class Cycler {
                 // Persisted before the desktop changes: `originalWallpaper` is write-once and
                 // `currentWallpapers()` reads the live desktop, so later records our own render.
                 var state = StateStore.load()
-                if state.originalWallpaper == nil {
-                    snapshotOriginalIfNeeded(&state)
+                if state.captureOriginalIfNeeded(WallpaperApplier.currentWallpapers) {
                     try? StateStore.save(state)
                 }
                 failure = commitRendered(rendered, layout: layout)

@@ -42,6 +42,14 @@ public struct WallspanState: Codable {
     public var selectionShuffled: Bool?
 
     public init() {}
+
+    /// Fills `originalWallpaper` from `current` only when nothing is saved yet. Returns whether
+    /// it changed, so the caller skips a needless save.
+    public mutating func captureOriginalIfNeeded(_ current: () -> [Snapshot]) -> Bool {
+        guard originalWallpaper == nil else { return false }
+        originalWallpaper = current()
+        return true
+    }
 }
 
 public enum StateStore {
