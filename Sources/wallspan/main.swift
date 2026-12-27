@@ -22,7 +22,7 @@ struct Args {
     /// every new option and silently drops the value when it is not. Booleans are stable.
     static let booleanFlags: Set<String> = [
         "dry-run", "sequential", "shuffle", "recursive", "no-recursive",
-        "revert", "purge", "help", "h", "json", "verbose",
+        "revert", "purge", "help", "h", "json", "verbose", "build-id",
     ]
 
     init(_ argv: [String]) {
@@ -141,6 +141,7 @@ func errorCode(for error: Error) -> JSONOutput.ErrorCode {
         case .notFound: return .systemWallpaperNotFound
         case .ambiguous: return .badArgument
         case .renderFailed, .cancelled: return .renderFailed
+        case .binaryReplaced: return .binaryReplaced
         }
     default:
         return .internalError
@@ -445,6 +446,8 @@ func cmdApply() throws {
         snapshotOriginalIfNeeded(&state)
         try StateStore.save(state)
     }
+    // Render children lead their own process groups, so a signal to this process alone must end them.
+    stopSignals = RenderSignals.install([SIGTERM, SIGINT, SIGHUP]) { exit(128 + $0) }
     let results = try applyOnce(image: image, layout: layout, dryRun: dryRun)
     if jsonMode {
         emit(Contract.AppliedReport(
@@ -1535,6 +1538,28 @@ final class Cycler {
         return pendingImage != nil
     }
 
+    static let replacedMessage = "wallspan was replaced by a different build; exiting so the new one takes over"
+
+    /// True for `binaryReplaced`, unwrapping a descriptor's error the way `RefusedRender` does.
+    static func isBinaryReplaced(_ error: Error) -> Bool {
+        switch error {
+        case WallpaperError.binaryReplaced: return true
+        case let e as DescriptorError: return isBinaryReplaced(e.underlying)
+        default: return false
+        }
+    }
+
+    /// Exits 75 so KeepAlive restarts the agent on the new binary; the wallpaper is left as it is.
+    func exitForReplacedBuild() -> Never {
+        print("[\(timestamp())] \(Cycler.replacedMessage)")
+        if isatty(STDOUT_FILENO) != 0 { print("start `wallspan cycle` again to continue") }
+        var status = StatusStore.load()
+        status.lastError = Cycler.replacedMessage
+        StatusStore.save(status)
+        RenderCancellation.killAllChildren()
+        exit(75)
+    }
+
     func finishApply(
         _ result: Result<RenderedSet, Error>, image: URL, layout: PhysicalLayout,
         displays: Set<String>?, origin: ApplyOrigin
@@ -1549,6 +1574,7 @@ final class Cycler {
             startApply(image: image, layout: self.layout, displays: displays, origin: origin)
             return
         }
+        if case .failure(let error) = result, Cycler.isBinaryReplaced(error) { exitForReplacedBuild() }
         if origin.isAdvance { pendingKey = nil }
         var failure: String?
         var rendered: RenderedSet?
@@ -1943,6 +1969,8 @@ final class Cycler {
 }
 
 var cycler: Cycler?
+/// Keeps the stop-signal sources of `cycle` and `apply` alive for the process.
+var stopSignals: RenderSignals.Token?
 /// Global so the lock outlives cmdCycle's frame. RunLoop.main.run() never returns, but a
 /// local would still leave ownership ambiguous.
 var cycleLock: InstanceLock?
@@ -2063,6 +2091,11 @@ func cmdCycle() throws {
     c.publishSource()
     // A previous run's skips describe nothing now.
     c.clearSkipped()
+    var startStatus = StatusStore.load()
+    if startStatus.lastError == Cycler.replacedMessage {
+        startStatus.lastError = nil
+        StatusStore.save(startStatus)
+    }
     if let selectionError {
         var status = StatusStore.load()
         status.lastError = selectionError
@@ -2073,15 +2106,15 @@ func cmdCycle() throws {
     c.startConfigWatch()
     CGDisplayRegisterReconfigurationCallback(reconfigCallback, nil)
 
-    let sigint = DispatchSource.makeSignalSource(signal: SIGINT, queue: .main)
-    sigint.setEventHandler {
-        // A render child outlives its parent otherwise, and a respawn would start a second.
-        RenderCancellation.killAllChildren()
-        print("\nstopped. `wallspan restore` returns your previous wallpaper.")
+    // A render child outlives its parent otherwise, and a respawn would start a second.
+    stopSignals = RenderSignals.install([SIGTERM, SIGINT, SIGHUP]) { signo in
+        switch signo {
+        case SIGINT: print("\nstopped. `wallspan restore` returns your previous wallpaper.")
+        case SIGTERM: print("[\(c.timestamp())] stopped by SIGTERM")
+        default: print("[\(c.timestamp())] stopped by SIGHUP")
+        }
         exit(0)
     }
-    sigint.resume()
-    signal(SIGINT, SIG_IGN)
 
     // `wallspan next` advances the running cycler. A signal, because "change now" has
     // nothing durable worth persisting — unlike pause, which is config precisely so it
@@ -2486,6 +2519,14 @@ if jsonMode, !jsonCapable.contains(args.subcommand) {
 
 /// Child of `DynamicWallpaper.renderInChild`: one job on stdin, one JSON line on stdout.
 func cmdRenderDynamic() -> Never {
+    if args.has("build-id") {
+        guard let id = BuildIdentity.current else { exit(1) }
+        print(id)
+        exit(0)
+    }
+    // Something other than Process may have started this child with these ignored.
+    for signo in [SIGTERM, SIGINT, SIGHUP, SIGUSR1] { signal(signo, SIG_DFL) }
+    ParentWatch.start()
     do {
         let report = try DynamicWallpaper.runRenderJob(FileHandle.standardInput.readDataToEndOfFile())
         emitRaw(report.line)
@@ -2526,5 +2567,7 @@ do {
         fail("unknown subcommand: \(args.subcommand)")
     }
 } catch {
+    // The render failed because its children were killed: a stop signal, not an error.
+    if let signo = RenderSignals.stoppedBy { exit(128 + signo) }
     fail("\(error)", code: errorCode(for: error))
 }

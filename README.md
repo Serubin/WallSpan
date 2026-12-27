@@ -191,7 +191,8 @@ nothing to turn on. Each display gets its own HEIC with every frame cropped for 
 display, and the metadata is copied across, so macOS keeps switching frames by itself.
 `--dry-run` writes those files and prints their paths and the frame count.
 `cycle` renders in the background, so it keeps following Spaces and config or display
-changes meanwhile, and drops a render that a newer change replaces.
+changes meanwhile, and drops a render that a newer change replaces. Stopping and upgrading
+are covered under [Stopping and upgrading](#stopping-and-upgrading).
 
 `wallspan apply "<name>.madesktop"` is the same as `apply --system "<name>"`: the descriptor
 is only a name, so it never needs decoding as an image.
@@ -311,6 +312,21 @@ picks up changes within seconds:
 for that many seconds, waiting at most half an interval or five minutes, whichever is
 shorter. `--idle-defer off` turns it off. Logs go to
 `~/Library/Logs/wallspan.log`.
+
+#### Stopping and upgrading
+
+SIGTERM, SIGINT and SIGHUP stop `cycle` and any render process within 3 seconds, so
+launchd stopping the agent leaves nothing rendering. A render process also exits when its
+parent dies, whatever the cause.
+
+When the `wallspan` binary is replaced while `cycle` runs, the next dynamic render is refused
+(`binary_replaced`) rather than rendered by the other build. `cycle` then exits with status
+75 so launchd restarts it on the new binary, which can take up to a minute; run `cycle`
+again if you started it by hand. The wallpaper on screen is left as it was. `apply` fails the
+same way, and nothing is applied.
+
+An agent started before this release is not covered: its dynamic renders fail with that
+message until it is restarted.
 
 ### Calibrating from the command line
 

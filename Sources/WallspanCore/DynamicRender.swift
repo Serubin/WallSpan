@@ -4,6 +4,7 @@
 import AppKit
 import Darwin
 import ImageIO
+import MachO
 
 /// What the parent sends a render child on stdin: everything needed to render one display's
 /// HEIC, and enough to notice the source or destination is not what the parent meant.
@@ -23,6 +24,8 @@ public struct DynamicRenderJob: Codable {
     var displayUUID: String
     var decodeTarget: CGSize
     var destination: String
+    /// `BuildIdentity.current` of the parent; a child of another build refuses the job.
+    var build: String?
 
     public init(
         source: URL, info: DynamicWallpaper.Info, layout: PhysicalLayout, displayUUID: String,
@@ -38,6 +41,7 @@ public struct DynamicRenderJob: Codable {
         self.displayUUID = displayUUID
         self.decodeTarget = decodeTarget
         self.destination = destination.path
+        build = BuildIdentity.current
     }
 
     static func tagPlist(_ info: DynamicWallpaper.Info) throws -> Data {
@@ -64,6 +68,7 @@ public struct DynamicRenderJob: Codable {
     /// Re-checks everything the parent claimed, then renders. Runs in the child.
     func run(renderDirectory: URL = StateStore.renderDirectory) throws -> Int {
         try validateDestination(renderDirectory: renderDirectory)
+        ParentWatch.setDestination(URL(fileURLWithPath: destination))
         let url = URL(fileURLWithPath: source)
         let (size, mtime) = try DynamicWallpaper.sourceStat(url)
         guard size == sourceSize, abs(mtime - sourceMTime) < 0.001 else {
@@ -98,13 +103,15 @@ public struct DynamicRenderReport: Codable {
     public var peakFootprint: Int?
     public var estimate: Int?
     public var error: JSONOutput.ErrorPayload?
+    /// The child's `BuildIdentity.current`, so the parent can tell an older or newer child.
+    public var build: String?
 
     public init(
         peakRSS: Int? = nil, peakFootprint: Int? = nil, estimate: Int? = nil,
-        error: JSONOutput.ErrorPayload? = nil
+        error: JSONOutput.ErrorPayload? = nil, build: String? = BuildIdentity.current
     ) {
         self.peakRSS = peakRSS; self.peakFootprint = peakFootprint
-        self.estimate = estimate; self.error = error
+        self.estimate = estimate; self.error = error; self.build = build
     }
 
     public var line: String {
@@ -132,6 +139,17 @@ extension DynamicWallpaper {
     /// The child side of `renderInChild`: decodes one job from `input`, renders it, and
     /// reports this process's peak memory. Throws on any failure; the caller prints it.
     public static func runRenderJob(_ input: Data) throws -> DynamicRenderReport {
+        struct BuildOnly: Decodable { let build: String? }
+        let sent: BuildOnly
+        do { sent = try JSONDecoder().decode(BuildOnly.self, from: input) } catch {
+            throw WallpaperError.renderFailed("unreadable render job: \(error)")
+        }
+        guard let mine = BuildIdentity.current, sent.build == mine else {
+            let why = WallpaperError.binaryReplaced(
+                "this render process is a different build of wallspan than the one that asked for it")
+            FileHandle.standardError.write(Data("\(why)\n".utf8))
+            throw why
+        }
         let job: DynamicRenderJob
         do { job = try JSONDecoder().decode(DynamicRenderJob.self, from: input) } catch {
             throw WallpaperError.renderFailed("unreadable render job: \(error)")
@@ -161,9 +179,10 @@ extension DynamicWallpaper {
     }
 
     /// Runs one render child on `input`; every way it can fail becomes a `WallpaperError`.
+    /// `expectedBuild` is what a decoded report must name; tests pass their own.
     static func runChild(
         _ exe: URL, input: Data, dest: URL, timeout: TimeInterval,
-        cancellation: RenderCancellation? = nil
+        cancellation: RenderCancellation? = nil, expectedBuild: String? = BuildIdentity.current
     ) throws -> DynamicRenderReport {
         try cancellation?.check()
         let process = Process()
@@ -175,12 +194,21 @@ extension DynamicWallpaper {
         process.standardError = stderr
         let exited = DispatchSemaphore(value: 0)
         process.terminationHandler = { _ in exited.signal() }
-        if let cancellation {
-            guard try cancellation.launch(process) else { throw WallpaperError.cancelled }
-        } else {
-            try process.run()
+        do {
+            guard try RenderChildren.launch(process, dest: dest, cancellation: cancellation) else {
+                throw WallpaperError.cancelled
+            }
+        } catch let e as WallpaperError {
+            throw e
+        } catch {
+            // Foundation reports a missing and a non-executable file alike, with no POSIX error.
+            if !FileManager.default.isExecutableFile(atPath: exe.path) {
+                throw WallpaperError.binaryReplaced(
+                    "the wallspan executable at \(exe.path) is gone or was replaced; run it again")
+            }
+            throw error
         }
-        defer { cancellation?.release(process) }
+        defer { RenderChildren.release(process, cancellation: cancellation) }
 
         var out = Data(), err = Data()
         let readers = DispatchGroup()
@@ -221,14 +249,25 @@ extension DynamicWallpaper {
         let report = String(decoding: out, as: UTF8.self)
             .split(separator: "\n").last
             .flatMap { try? JSONDecoder().decode(DynamicRenderReport.self, from: Data($0.utf8)) }
-        if !timedOut, process.terminationStatus == 0, let report, report.error == nil { return report }
+        // Before the success return: a report from another build is never a result.
+        let otherBuild = report.map { expectedBuild == nil || $0.build != expectedBuild } ?? false
+        if !otherBuild, !timedOut, process.terminationStatus == 0, let report, report.error == nil {
+            return report
+        }
 
+        // Removes a file the other build wrote too, which a later run would take as a cache hit.
+        if otherBuild { try? FileManager.default.removeItem(at: dest) }
         sweepTemporaries(beside: dest)
         try cancellation?.check()
         if timedOut {
             throw WallpaperError.renderFailed("render of \(dest.lastPathComponent) timed out after \(Int(timeout)) s")
         }
+        if otherBuild {
+            throw WallpaperError.binaryReplaced(
+                "wallspan was replaced by a different build while it ran; run it again")
+        }
         if let e = report?.error {
+            if e.code == .binaryReplaced { throw WallpaperError.binaryReplaced(e.message) }
             throw e.code == .unsupportedWallpaper
                 ? WallpaperError.unsupported(e.message) : WallpaperError.renderFailed(e.message)
         }
@@ -240,13 +279,115 @@ extension DynamicWallpaper {
             "render of \(dest.lastPathComponent) \(how)" + (tail.isEmpty ? "" : ": \(tail)"))
     }
 
-    /// A killed child cannot run the atomic writer's cleanup.
-    private static func sweepTemporaries(beside dest: URL) {
+    /// A killed child cannot run the atomic writer's cleanup; ImageIO's own sibling is `..name…`.
+    static func sweepTemporaries(beside dest: URL) {
         let dir = dest.deletingLastPathComponent()
         for f in (try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? []
-        where f.hasPrefix("." + dest.lastPathComponent) {
+        where f.hasPrefix("." + dest.lastPathComponent) || f.hasPrefix(".." + dest.lastPathComponent) {
             try? FileManager.default.removeItem(at: dir.appendingPathComponent(f))
         }
+    }
+}
+
+/// The Mach-O `LC_UUID` of the running main image: it names the code that is executing,
+/// whatever file now sits at the path.
+public enum BuildIdentity {
+    public static let current: String? = {
+        guard let header = _dyld_get_image_header(0) else { return nil }
+        var cmd = UnsafeRawPointer(header).advanced(by: MemoryLayout<mach_header_64>.size)
+        for _ in 0..<header.pointee.ncmds {
+            let lc = cmd.load(as: load_command.self)
+            if lc.cmd == UInt32(LC_UUID) {
+                let uuid = cmd.load(as: uuid_command.self).uuid
+                return UUID(uuid: uuid).uuidString
+            }
+            cmd = cmd.advanced(by: Int(lc.cmdsize))
+        }
+        return nil
+    }()
+}
+
+/// Lets a render child end itself when its parent dies, since nothing else will.
+public enum ParentWatch {
+    private static let lock = NSLock()
+    private static var destination: URL?
+    private static var source: DispatchSourceProcess?
+
+    /// Recorded once the job's destination has been validated.
+    static func setDestination(_ url: URL) {
+        lock.lock(); defer { lock.unlock() }
+        destination = url
+    }
+
+    /// Arms a watch on the parent; on its exit, removes this child's temporaries and exits.
+    public static func start() {
+        let parent = getppid()
+        let gone = {
+            lock.lock()
+            let dest = destination
+            lock.unlock()
+            if let dest { DynamicWallpaper.sweepTemporaries(beside: dest) }
+            _exit(1)
+        }
+        let watch = DispatchSource.makeProcessSource(
+            identifier: parent, eventMask: .exit, queue: .global())
+        watch.setEventHandler(handler: gone)
+        watch.resume()
+        lock.lock(); source = watch; lock.unlock()
+        // The parent may have exited before the source was armed.
+        if parent == 1 || getppid() != parent { gone() }
+    }
+}
+
+/// Every render child in the process, whoever started it, so a stop signal reaches all of them.
+enum RenderChildren {
+    /// Guards `live` and `stopping`, and is held while a child is spawned and registered.
+    private static let lock = NSLock()
+    private static var live: [(process: Process, dest: URL)] = []
+    private static var stopping = false
+
+    static var isStopping: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return stopping
+    }
+
+    /// Starts `process` and registers it in one step, unless stopping or cancelled; false
+    /// means it was not started.
+    static func launch(_ process: Process, dest: URL, cancellation: RenderCancellation?) throws -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        guard !stopping else { return false }
+        if let cancellation {
+            guard try cancellation.start(process) else { return false }
+        } else {
+            try process.run()
+        }
+        live.append((process, dest))
+        return true
+    }
+
+    static func release(_ process: Process, cancellation: RenderCancellation?) {
+        lock.lock(); defer { lock.unlock() }
+        cancellation?.detach()
+        live.removeAll { $0.process === process }
+    }
+
+    static func killAll() {
+        lock.lock()
+        stopping = true
+        let children = live
+        for c in children where c.process.isRunning { kill(c.process.processIdentifier, SIGKILL) }
+        lock.unlock()
+
+        let deadline = Date().addingTimeInterval(1)
+        while Date() < deadline, children.contains(where: { $0.process.isRunning }) {
+            usleep(10_000)
+        }
+        for c in children where !c.process.isRunning { DynamicWallpaper.sweepTemporaries(beside: c.dest) }
+    }
+
+    static func resetForTests() {
+        lock.lock(); defer { lock.unlock() }
+        stopping = false
     }
 }
 
@@ -255,11 +396,6 @@ public final class RenderCancellation {
     private let lock = NSLock()
     private var cancelTime: Date?
     private var child: Process?
-
-    /// Every live render child in the process, so SIGINT can reach one whose request was
-    /// already superseded. Guarded by `launchLock`, which `launch` also holds while spawning.
-    private static let launchLock = NSLock()
-    private static var live: [Process] = []
 
     public init() {}
 
@@ -283,28 +419,26 @@ public final class RenderCancellation {
         if isCancelled { throw WallpaperError.cancelled }
     }
 
-    /// Starts `process` unless cancelled; false means it was not started. Start and
-    /// registration are one step against `killAllChildren`, so a child cannot slip past it.
-    func launch(_ process: Process) throws -> Bool {
-        RenderCancellation.launchLock.lock(); defer { RenderCancellation.launchLock.unlock() }
+    /// Runs `process` unless cancelled; called with the registry lock held.
+    func start(_ process: Process) throws -> Bool {
         lock.lock(); defer { lock.unlock() }
         guard cancelTime == nil else { return false }
         try process.run()
         child = process
-        RenderCancellation.live.append(process)
         return true
     }
 
-    func release(_ process: Process) {
-        RenderCancellation.launchLock.lock(); defer { RenderCancellation.launchLock.unlock() }
+    func detach() {
         lock.lock(); defer { lock.unlock() }
         child = nil
-        RenderCancellation.live.removeAll { $0 === process }
     }
 
-    /// SIGKILLs every render child still running, for the SIGINT handler.
-    public static func killAllChildren() {
-        launchLock.lock(); defer { launchLock.unlock() }
-        for p in live where p.isRunning { kill(p.processIdentifier, SIGKILL) }
-    }
+    /// True once `killAllChildren` has run: nothing launches and no render result is used.
+    public static var isStopping: Bool { RenderChildren.isStopping }
+
+    /// SIGKILLs every render child still running, sweeps what they left, and refuses every
+    /// later launch. For the stop-signal handler.
+    public static func killAllChildren() { RenderChildren.killAll() }
+
+    static func resetStoppingForTests() { RenderChildren.resetForTests() }
 }

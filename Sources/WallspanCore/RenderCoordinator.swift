@@ -80,6 +80,10 @@ public final class RenderCoordinator<Output> {
         _ mine: Int, _ token: RenderCancellation, _ result: Result<Output, Error>,
         _ commit: @escaping (Result<Output, Error>) -> Void
     ) {
+        guard !RenderCancellation.isStopping else {
+            log("stopping; render result dropped")
+            return
+        }
         guard mine == generation, !token.isCancelled else {
             log("render superseded; result dropped")
             return

@@ -301,6 +301,7 @@ Codes are stable; `message` is not — never parse it.
 | `agent_not_running` | the LaunchAgent is not loaded |
 | `already_running` | another `cycle` holds the lock |
 | `render_failed` | decode or render failed |
+| `binary_replaced` | the wallspan binary was replaced while a dynamic render ran, so the render was refused rather than mixing two builds; run the command again |
 | `unsupported_wallpaper` | a video wallpaper, or a dynamic one over the 32-frame limit or the 2 GiB render-memory limit |
 | `system_wallpaper_not_downloaded` | a macOS wallpaper that is not on disk yet, from `apply --system` or `apply <path>.madesktop`; the user picks it once in System Settings > Wallpaper |
 | `system_wallpaper_not_found` | no macOS wallpaper has that name, from `apply --system` or `apply <path>.madesktop` |
