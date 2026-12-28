@@ -243,6 +243,11 @@ are covered under [Stopping and upgrading](#stopping-and-upgrading).
 `wallspan apply "<name>.madesktop"` is the same as `apply --system "<name>"`: the descriptor
 is only a name, so it never needs decoding as an image.
 
+With a cycler running or paused, `wallspan apply` hands the image to the cycler as a `show`,
+so the menu and window name it and it stays up on every Space. `wallspan restore` makes
+status name the restored wallpaper, or nothing when the displays got different ones or one
+had none saved.
+
 Anything else takes the usual PNG path, including a single-frame HEIC and a multi-frame one
 without that metadata. `preview` shows frame 0 only. Sources over 32 frames are refused.
 

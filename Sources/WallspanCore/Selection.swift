@@ -30,6 +30,11 @@ public enum SelectionEntry: Equatable {
         }
     }
 
+    /// The entry a command line apply hands the cycler: the built-in it resolved, else the path.
+    public static func forApplied(image: String, entry: String?) -> SelectionEntry {
+        entry.flatMap { SelectionEntry(key: $0) } ?? .file(image)
+    }
+
     /// Names the entry in logs and in `status.skipped`.
     public var label: String {
         if case .unrecognised(let raw) = self {
@@ -48,6 +53,13 @@ public struct ShowStamp: Codable, Equatable {
     public init(key: String, since: String) {
         self.key = key
         self.since = since
+    }
+
+    /// When the request was made, nil for a stamp that does not parse.
+    public var date: Date? {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return formatter.date(from: since)
     }
 }
 

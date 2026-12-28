@@ -155,10 +155,13 @@ countdown for a cycler that died an hour ago.
   it, nothing is applied, or the writer predates the key, so `null` means "unknown, use the
   basename of `currentImage`". The cycler writes it with `currentImage`: a chosen-list pick
   or a `show` sets it, and the next folder image clears it, also inside a rotation that
-  includes the folder. `wallspan apply` writes it only when no
-  cycler runs, from the canonical built-in name (`apply --system sonoma` records
-  `system:Sonoma`; a plain path records `null`), and a dry run writes nothing. It survives an
-  app or agent restart, and is reported whether or not a cycler runs.
+  includes the folder. `wallspan apply` writes it from the canonical built-in name
+  (`apply --system sonoma` records `system:Sonoma`; a plain path records `null`), whether or
+  not a cycler runs, and a dry run writes nothing. With a cycler up it also asks the cycler
+  to show the image, so the cycler keeps it. `wallspan restore` sets `currentImage` to the
+  restored path with `currentEntry` `null` when every attached display got the same one, and
+  clears both (and `appliedAt`) otherwise. It survives an app or agent restart, and is
+  reported whether or not a cycler runs.
 
 ### The chosen list
 
