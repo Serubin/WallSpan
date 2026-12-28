@@ -12,17 +12,19 @@ enum CalibrationFixtures {
         var uuid: String
         var name: String
         var x: Double, y: Double, width: Double, height: Double
+        /// Pixels per mm; displays differ, so a value read for one is wrong for another.
+        var density: Double = 4
     }
 
     static let wide = Spec(uuid: "WIDE", name: "Wide", x: 0, y: 0, width: 600, height: 340)
-    static let portrait = Spec(uuid: "PORT", name: "Portrait", x: 600, y: -90, width: 290, height: 520)
+    static let portrait = Spec(uuid: "PORT", name: "Portrait", x: 600, y: -90, width: 290, height: 520, density: 6)
     static let small = Spec(uuid: "SMALL", name: "Small", x: 910, y: 80, width: 120, height: 80)
 
     static func displayJSON(_ s: Spec) -> String {
         """
-        {"uuid":"\(s.uuid)","name":"\(s.name)","pixelWidth":\(Int(s.width * 4)),\
-        "pixelHeight":\(Int(s.height * 4)),"originMM":[\(s.x),\(s.y)],\
-        "sizeMM":[\(s.width),\(s.height)],"pxPerMMX":4,"pxPerMMY":4}
+        {"uuid":"\(s.uuid)","name":"\(s.name)","pixelWidth":\(Int(s.width * s.density)),\
+        "pixelHeight":\(Int(s.height * s.density)),"originMM":[\(s.x),\(s.y)],\
+        "sizeMM":[\(s.width),\(s.height)],"pxPerMMX":\(s.density),"pxPerMMY":\(s.density)}
         """
     }
 

@@ -219,7 +219,9 @@ struct CalibrationView: View {
                         .buttonStyle(.bordered)
                         .accessibilityLabel("Slightly smaller")
                         .help("0.1% smaller (⌥↓)")
+                        // A new field per display, so text read for one is never committed to another.
                         PPIField(value: display.ppi) { model.setPPI($0) }
+                            .id(display.uuid)
                         Button { model.scaleBy(percent: 0.1) } label: {
                             Image(systemName: "plus").font(.system(size: 11, weight: .semibold))
                                 .frame(width: 30, height: 28)
