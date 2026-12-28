@@ -206,7 +206,7 @@ final class StatusItemController: NSObject, NSMenuDelegate {
                 self?.updateAbout()
                 self?.repairAgentIfBroken()
                 if self?.menuIsOpen == true { self?.rebuild() }
-                self?.library.update(status: status, agent: agent)
+                self?.library.update(status: status, agent: agent, layout: layout)
                 self?.reresolveIfIncompatible(incompatible, runner: runner)
             }
         }
@@ -675,19 +675,7 @@ final class StatusItemController: NSObject, NSMenuDelegate {
     }
 
     @objc private func chooseFolder() {
-        NSApp.activate(ignoringOtherApps: true)
-        let panel = NSOpenPanel()
-        panel.canChooseDirectories = true
-        panel.canChooseFiles = false
-        panel.allowsMultipleSelection = false
-        panel.prompt = "Use Folder"
-        panel.message = "Choose a folder of wallpapers to cycle."
-        // ~/Pictures is not TCC-protected, unlike Desktop, Documents and Downloads — and the
-        // agent is a separate binary launchd spawns, so it cannot show a permission prompt
-        // if it is denied. Steering the default here avoids the most common silent failure.
-        panel.directoryURL = FileManager.default.urls(for: .picturesDirectory, in: .userDomainMask).first
-
-        guard panel.runModal() == .OK, let url = panel.url else { return }
+        guard let url = FolderPanel.choose() else { return }
         perform(["config", "set", "--dir", url.path], describing: "set the folder")
     }
 

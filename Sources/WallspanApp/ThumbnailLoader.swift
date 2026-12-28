@@ -22,15 +22,42 @@ final class ThumbnailLoader: @unchecked Sendable {
         return cache
     }()
 
-    /// The longest side a decode produces, in pixels.
-    static func maxPixel(points: CGFloat, scale: CGFloat) -> Int {
-        max(16, Int((points * max(scale, 1)).rounded(.up)))
+    /// A box in pixels from one in points.
+    static func pixels(points: CGSize, scale: CGFloat) -> CGSize {
+        CGSize(width: (points.width * max(scale, 1)).rounded(.up),
+               height: (points.height * max(scale, 1)).rounded(.up))
+    }
+
+    /// The longest side to decode so the image, scaled to fill `box`, is never enlarged:
+    /// the short side must cover the box, whichever way the picture is turned. Never above
+    /// the original.
+    static func maxPixel(source: CGSize, covering box: CGSize) -> Int {
+        let longest = max(source.width, source.height)
+        guard source.width > 0, source.height > 0 else {
+            return max(16, Int(max(box.width, box.height).rounded(.up)))
+        }
+        let scale = max(box.width / source.width, box.height / source.height)
+        guard scale < 1 else { return Int(longest) }
+        return max(16, Int((longest * scale).rounded(.up)))
+    }
+
+    /// The picture's size as it is shown: orientation applied, so a rotated photo's
+    /// width and height are the right way round.
+    static func displaySize(of source: CGImageSource) -> CGSize? {
+        guard let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let width = (properties[kCGImagePropertyPixelWidth] as? NSNumber)?.doubleValue,
+              let height = (properties[kCGImagePropertyPixelHeight] as? NSNumber)?.doubleValue
+        else { return nil }
+        let orientation = (properties[kCGImagePropertyOrientation] as? NSNumber)?.intValue ?? 1
+        return (5...8).contains(orientation)
+            ? CGSize(width: height, height: width) : CGSize(width: width, height: height)
     }
 
     /// Nil when the file cannot be decoded, or the request was cancelled first. Cancelling
-    /// the calling task drops the request if it has not started.
-    func image(at url: URL, maxPixel: Int) async -> NSImage? {
-        guard let key = Self.key(url, maxPixel: maxPixel) else { return nil }
+    /// the calling task drops the request if it has not started. `box` is the area, in
+    /// pixels, the picture will fill.
+    func image(at url: URL, covering box: CGSize) async -> NSImage? {
+        guard let key = Self.key(url, box: box) else { return nil }
         if let hit = cache.object(forKey: key as NSString) { return hit }
 
         let request = Request()
@@ -38,7 +65,7 @@ final class ThumbnailLoader: @unchecked Sendable {
             await withCheckedContinuation { (continuation: CheckedContinuation<NSImage?, Never>) in
                 queue.addOperation { [self] in
                     // Always resumed: a queued operation that is itself cancelled never runs.
-                    guard !request.isCancelled, let image = Self.decode(url, maxPixel: maxPixel)
+                    guard !request.isCancelled, let image = Self.decode(url, covering: box)
                     else {
                         continuation.resume(returning: nil)
                         return
@@ -62,19 +89,21 @@ final class ThumbnailLoader: @unchecked Sendable {
     }
 
     /// Path, size and mtime, so an edited file is decoded again.
-    private static func key(_ url: URL, maxPixel: Int) -> String? {
+    private static func key(_ url: URL, box: CGSize) -> String? {
         var info = stat()
         guard stat(url.path, &info) == 0 else { return nil }
-        return "\(url.path)|\(maxPixel)|\(info.st_mtimespec.tv_sec).\(info.st_mtimespec.tv_nsec)"
+        return "\(url.path)|\(Int(box.width))x\(Int(box.height))|\(info.st_mtimespec.tv_sec).\(info.st_mtimespec.tv_nsec)"
     }
 
     /// The primary image only, which is all a dynamic HEIC needs for a preview.
-    private static func decode(_ url: URL, maxPixel: Int) -> NSImage? {
+    static func decode(_ url: URL, covering box: CGSize) -> NSImage? {
         guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
+        let longestSide = Self.maxPixel(
+            source: Self.displaySize(of: source) ?? .zero, covering: box)
         let options: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceThumbnailMaxPixelSize: maxPixel,
+            kCGImageSourceThumbnailMaxPixelSize: longestSide,
             kCGImageSourceShouldCacheImmediately: true,
         ]
         guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)

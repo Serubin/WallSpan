@@ -76,15 +76,23 @@ back.
 
 ### Wallpapers window
 
-**Wallpapers…** opens a window with a grid of previews: the wallpapers macOS ships (Dynamic
-first, then Still) and the images in your folder. Tick the ones you want and press **Apply**.
-The line above the button says what will happen before you do.
+**Wallpapers…** opens a window with your displays on top, drawn as they sit on your desk
+with the current wallpaper across them, and the controls beside them: **Enable Wallspan** and
+**Rotate** switches, the **Change every** interval and **Next Wallpaper**. Below them the
+rotation strip lists what the cycler walks, in order, with the one up now ringed. Below that,
+one scrolling page holds **Your Folder**, **Dynamic** and **Still**, with a list on the side
+that jumps to a category and follows the one in view.
 
-- **One ticked** wallpaper stays up and follows you to every desktop (Space) and display.
-- **Several ticked** rotate on the **Change Every** interval, in your order or shuffled,
-  exactly those. Built-ins and folder images can be mixed.
-- **Whole folder** cycles every image in your folder, as before. Your ticks are kept for
-  next time.
+- **Enable Wallspan** keeps the wallpaper on every desktop (Space) and display. It is the background
+  agent, so it keeps running after you quit the app and across logins. **Rotate** is
+  separate: with it off, one wallpaper stays up and still follows you everywhere.
+- **Clicking a wallpaper shows it now**, with no Apply button, and turns Wallspan on if it was
+  off. With Rotate on it also joins the rotation. The tick on a tile adds or removes it, and
+  the × on a strip item takes it out. The rotation keeps the order you added things in, and
+  never goes empty.
+- **Your Folder** comes first. **Change Folder…** is in its header, and **Rotate the whole
+  folder** rotates every image in it, including ones added later, together with anything
+  else you have ticked.
 - A dynamic wallpaper is labelled **Time of day** (it follows the sun, as Big Sur does) or
   **Light and Dark** (it follows the appearance setting, as Iridescence does).
 - A built-in that is not downloaded and that Apple's catalogue lists has a **Download · N MB**
@@ -94,22 +102,20 @@ The line above the button says what will happen before you do.
   menu reads **Wallpapers — Downloading 42%** meanwhile. See [Downloading built-in
   wallpapers](#downloading-built-in-wallpapers).
 - Built-ins that are not downloaded and cannot be offered, because Apple's catalogue is
-  missing on this Mac or does not list them, cannot be ticked. Pick each one once in System
-  Settings > Wallpaper (the window links to it) and it becomes tickable.
-- **Apply** needs background cycling, because that is what keeps the choice up and follows
-  Spaces. The button says when it will turn cycling on, restart it, switch it to this copy of
-  wallspan, or resume it from a pause. If a `wallspan cycle` is running in a terminal, Apply
-  writes the list for it to pick up and does not start a second cycler; a terminal started
-  as `wallspan cycle <folder>` keeps cycling that folder, and the window says so.
-- The menu header names the wallpaper on screen: a built-in by its name (not the downloaded
-  file's ID), a file by its filename. It keeps the name across restarts, and goes back to
-  the folder's image names when cycling returns to the folder.
-- Previews are decoded at preview size, off the main thread, so a large folder stays
-  responsive. Tiles, ticks, **Download** and **Cancel** are all reachable by keyboard and
-  VoiceOver: arrow keys move between tiles, Space ticks one, Return applies.
-- The window needs a `wallspan` with `select`, `system` and `folder`. With an older one on
-  your PATH it opens with a banner saying so, offers the upgrade commands, and disables
-  ticking and Apply; **Choose Folder…** and **Enable Cycling** keep working.
+  missing on this Mac or does not list them, cannot be shown. Pick each one once in System
+  Settings > Wallpaper (the window links to it) and it becomes available.
+- If a `wallspan cycle` is running in a terminal, the Enable Wallspan switch is off-limits, because
+  that terminal is doing the job; stop it there first.
+- The menu header names the wallpaper on screen, and the window's picture of it uses the same
+  name: a built-in by its name (not the downloaded file's ID), a file by its filename. It
+  keeps the name across restarts, and goes back to the folder's image names when the rotation
+  returns to a folder image.
+- Previews are decoded at the size they are drawn, off the main thread, so a large folder
+  stays responsive. Everything is reachable by keyboard and VoiceOver: arrow keys move
+  between tiles, Return or Space shows one, T ticks it, and a context menu offers the same.
+- The window needs a `wallspan` with `show`. With an older one on your PATH it opens with a
+  banner saying so, offers the upgrade commands, and leaves everything switched off. After
+  upgrading in place, an agent started before the upgrade is restarted on your next click.
 
 ## Calibrating your displays
 

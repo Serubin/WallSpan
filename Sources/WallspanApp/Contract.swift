@@ -121,6 +121,11 @@ enum Contract {
         var selectionError: String?
         /// Chosen wallpapers the cycler could not use on its last advance.
         var skipped: [Skipped]
+        /// The key of a wallpaper put up by `show` that is still on screen; nil from an older
+        /// CLI, and while nothing runs.
+        var showing: String?
+        /// Whether the rotation also takes every image in the folder.
+        var includeFolder: Bool
 
         struct Skipped: Decodable, Equatable {
             var entry: String
@@ -144,6 +149,8 @@ enum Contract {
             selectionCount = c.or("selectionCount", 0)
             selectionError = c.opt("selectionError")
             skipped = c.or("skipped", [])
+            showing = c.opt("showing")
+            includeFolder = c.or("includeFolder", false)
             running = c.or("running", false)
             pid = c.opt("pid")
             paused = c.or("paused", false)
@@ -273,16 +280,29 @@ enum Contract {
 
         var active: Bool
         var entries: [Entry]
+        /// The rotation also takes every image in the folder. False from an older CLI.
+        var includeFolder: Bool
+        /// The configured folder at the time of the read, or nil.
+        var folderPath: String?
+        /// The wallpaper `show` put up, or nil.
+        var showing: Entry?
 
-        init(active: Bool, entries: [Entry]) {
+        init(active: Bool, entries: [Entry], includeFolder: Bool = false,
+             folderPath: String? = nil, showing: Entry? = nil) {
             self.active = active
             self.entries = entries
+            self.includeFolder = includeFolder
+            self.folderPath = folderPath
+            self.showing = showing
         }
 
         init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: AnyKey.self)
             active = c.or("active", false)
             entries = c.or("entries", [])
+            includeFolder = c.or("includeFolder", false)
+            folderPath = c.opt("folderPath")
+            showing = c.opt("showing")
         }
     }
 

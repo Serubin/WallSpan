@@ -6,11 +6,7 @@ import Foundation
 /// The wallpaper window's model, with no AppKit so every rule is testable without a screen.
 /// The views only render what these functions return.
 enum WallpaperChoice {
-    enum Mode: Equatable {
-        case ticked, folder
-    }
-
-    enum Section: Equatable {
+    enum Section: Hashable {
         case dynamic, still, folder
     }
 
@@ -180,11 +176,11 @@ enum WallpaperChoice {
     /// An entry of the stored list that the grid does not show.
     struct Extra: Identifiable, Equatable {
         enum Status: Equatable {
-            /// Still usable: passed back on Apply while ticked.
+            /// Still usable: passed back to `select set` while it is in the list.
             case keep
             /// A missing file or unknown built-in: `select set` would refuse the whole list.
             case missing
-            /// Written by a newer wallspan; it has no argument form, so Apply drops it.
+            /// Written by a newer wallspan; it has no argument form, so a change drops it.
             case unknown
         }
 
@@ -255,9 +251,9 @@ enum WallpaperChoice {
               status: .unknown)
     }
 
-    // MARK: - what Apply will do
+    // MARK: - what is going on
 
-    /// What cycling looks like now, with the binary comparisons already made.
+    /// What Wallspan looks like now, with the binary comparisons already made.
     struct Cycling: Equatable {
         var running = false
         var paused = false
@@ -267,204 +263,586 @@ enum WallpaperChoice {
         var agentOnResolvedBinary = false
         /// The agent runs a binary this app passed over as newer; switching would downgrade.
         var agentOnNewerBinary = false
+        /// The agent started before the binary it runs was last written, so it predates `show`.
+        var agentStale = false
         var resolvedBinary = ""
+
+        /// Wallspan is on while the agent is loaded or a foreground `cycle` runs.
+        var wallspanOn: Bool { agentLoaded || running }
+        var rotateOn: Bool { !paused }
     }
 
-    struct Inputs {
-        var mode: Mode
-        var tiles: [Tile]
-        var extras: [Extra]
-        var ticked: Set<String>
-        /// The configured folder's name, or nil when none is set.
-        var folderName: String?
-        var folderImageCount: Int?
-        var intervalSeconds: Double
-        var shuffle: Bool
-        /// The built-in being downloaded now.
-        var downloading: String?
-        /// The CLI has `select`.
-        var canSelect: Bool
-        var cycling: Cycling
+    /// Everything the window's rules read, so each one is a pure function of this.
+    struct Situation {
+        /// The CLI has `show`; without it nothing here can be done.
+        var canShow = true
+        /// Nil when `selection.json` cannot be read.
+        var selection: Contract.Selection?
+        var folderSet = false
+        /// The folder's images, normalized.
+        var folderImages: [String] = []
+        var tiles: [Tile] = []
+        var cycling = Cycling()
+
+        var listInUse: Bool { selection.map { $0.active && !$0.entries.isEmpty } ?? false }
+        var includeFolder: Bool { listInUse && selection?.includeFolder == true }
+        /// The folder rotates by itself: no list in use, and a folder to rotate.
+        var folderMode: Bool { selection != nil && !listInUse && folderSet }
+        var folderRotates: Bool { includeFolder || folderMode }
     }
 
-    struct ApplyPlan: Equatable {
-        enum Selection: Equatable {
-            case list([String])
-            case folder
-        }
+    // MARK: - the rotation
 
-        var selection: Selection
-        /// Run `agent install --binary <this>` after writing the selection.
-        var installBinary: String?
-        var resume: Bool
-
-        /// What `status.source` reads once the cycler has picked this up.
-        var expectedSource: String {
-            if case .folder = selection { return "folder" }
-            return "selection"
-        }
+    /// One wallpaper of the rotation, as the strip draws it.
+    struct RotationItem: Identifiable, Equatable {
+        /// The tile id, `system:<name>` or `file:<path>`; `unknown:<n>` for a newer wallspan's.
+        var id: String
+        var label: String
+        /// What `select set` takes; nil for an entry the CLI would refuse or cannot be written.
+        var argument: String?
+        var status: Extra.Status
+        /// Comes from the folder rather than the stored list.
+        var fromFolder = false
     }
 
-    struct Summary: Equatable {
-        var headline: String
-        /// Per-entry lines about what is not ready, then what happens to cycling.
-        var details: [String] = []
-        var showsSettingsLink = false
-        var applyTitle = "Apply"
-        var canApply = false
-        var plan: ApplyPlan?
-    }
-
-    static func summarize(_ i: Inputs) -> Summary {
-        var summary = i.mode == .folder ? summarizeFolder(i) : summarizeTicked(i)
-        // Any tile that can be neither downloaded nor applied, ticked or not.
-        if i.tiles.contains(where: { $0.availability == .notDownloaded && !$0.hasOffer }) {
-            summary.showsSettingsLink = true
-        }
-        guard summary.canApply else { return summary }
-
-        let step = cyclingStep(i.cycling)
-        var actions: [String] = []
-        if let action = step.action { actions.append(action) }
-        if i.cycling.paused {
-            actions.append("Resume")
-            summary.details.append("Cycling is paused, so applying also resumes it.")
-        }
-        let unknown = i.mode == .ticked ? i.extras.filter { $0.status == .unknown }.count : 0
-        if unknown > 0 {
-            actions.append("Remove \(unknown) Unknown \(unknown == 1 ? "Entry" : "Entries")")
-        }
-        if let note = step.note { summary.details.append(note) }
-        summary.applyTitle = title(actions)
-        summary.plan?.installBinary = step.install
-        summary.plan?.resume = i.cycling.paused
-        return summary
-    }
-
-    static func title(_ actions: [String]) -> String {
-        switch actions.count {
-        case 0: return "Apply"
-        case 1: return "Apply and \(actions[0])"
-        default: return "Apply, \(actions.dropLast().joined(separator: ", ")) and \(actions.last!)"
-        }
-    }
-
-    private static func summarizeFolder(_ i: Inputs) -> Summary {
-        guard let folder = i.folderName else {
-            return Summary(headline: "Choose a folder first, from the Wallspan menu.")
-        }
-        guard i.canSelect else { return Summary(headline: "Cycles the images in \(folder).") }
-        let every = every(i.intervalSeconds)
-        switch i.folderImageCount {
-        case 0?:
-            return Summary(headline: "\(folder) has no images to cycle.")
-        case let count?:
-            return Summary(
-                headline: "Cycles all \(count) image\(count == 1 ? "" : "s") in \(folder) \(every).",
-                canApply: true, plan: ApplyPlan(selection: .folder, resume: false))
-        case nil:
-            return Summary(
-                headline: "Cycles the images in \(folder) \(every).",
-                canApply: true, plan: ApplyPlan(selection: .folder, resume: false))
-        }
-    }
-
-    private static func summarizeTicked(_ i: Inputs) -> Summary {
-        let ticked = i.tiles.filter { i.ticked.contains($0.id) }
-        let kept = i.extras.filter { $0.status == .keep && i.ticked.contains($0.id) }
-        let usable = ticked.filter { $0.availability == .ready }
-        let waiting = ticked.filter { $0.availability == .notDownloaded }
-        let missing = i.extras.filter { $0.status == .missing }.count
-
-        var details: [String] = []
-        var settings = false
-        for tile in waiting {
-            if i.downloading == tile.name {
-                details.append("\(tile.name) joins once it has downloaded.")
-            } else if tile.hasOffer {
-                details.append(
-                    "\(tile.name) is not downloaded yet; download it from its preview to use it.")
-            } else {
-                details.append("\(tile.name) is not downloaded and Wallspan can't download it; "
-                    + "pick it once in System Settings to use it.")
-                settings = true
+    private static func storedItems(_ entries: [Contract.Selection.Entry]) -> [RotationItem] {
+        var items: [RotationItem] = []
+        for (index, entry) in entries.enumerated() {
+            let refused = entry.problem.map(refusedProblems.contains) ?? false
+            switch entry.kind {
+            case "system":
+                guard let name = entry.name, !name.isEmpty else {
+                    items.append(unknownItem(index))
+                    continue
+                }
+                let id = "system:\(name)"
+                items.append(RotationItem(
+                    id: id, label: name, argument: refused ? nil : id,
+                    status: refused ? .missing : .keep))
+            case "file":
+                guard let raw = entry.path, raw.hasPrefix("/") else {
+                    items.append(RotationItem(
+                        id: "file:\(entry.path ?? "")", label: entry.path ?? "a file", argument: nil,
+                        status: .missing))
+                    continue
+                }
+                let path = normalized(raw)
+                items.append(RotationItem(
+                    id: "file:\(path)", label: URL(fileURLWithPath: path).lastPathComponent,
+                    argument: refused ? nil : path, status: refused ? .missing : .keep))
+            default:
+                items.append(unknownItem(index))
             }
         }
-
-        let count = usable.count + kept.count
-        if ticked.isEmpty, kept.isEmpty {
-            return Summary(
-                headline: "Tick one wallpaper to keep it up, or several to rotate them.",
-                details: details, showsSettingsLink: settings)
-        }
-        if count == 0 {
-            let canDownload = waiting.contains { $0.hasOffer }
-            let headline = canDownload
-                ? "Download a ticked wallpaper first, or tick one that is ready."
-                : "None of the ticked wallpapers is downloaded. Pick them once in System "
-                    + "Settings, or tick one that is ready."
-            return Summary(headline: headline, details: details, showsSettingsLink: settings)
-        }
-
-        let headline: String
-        if count == 1 {
-            let name = usable.first?.name ?? kept[0].label
-            headline = "Keeps \(name) on every desktop and display."
-        } else {
-            headline = "Rotates these \(count) \(every(i.intervalSeconds)), "
-                + (i.shuffle ? "shuffled" : "in order")
-        }
-        if missing > 0 {
-            details.append("Removes \(missing) missing wallpaper\(missing == 1 ? "" : "s") "
-                + "from your list.")
-        }
-
-        let arguments = ticked.map(\.argument) + kept.compactMap(\.argument)
-        return Summary(
-            headline: headline, details: details, showsSettingsLink: settings,
-            canApply: i.canSelect,
-            plan: ApplyPlan(selection: .list(arguments), resume: false))
+        return items
     }
 
-    /// What Apply does about cycling, so the choice is held up and follows Spaces.
-    static func cyclingStep(_ c: Cycling) -> (install: String?, action: String?, note: String?) {
+    private static func unknownItem(_ index: Int) -> RotationItem {
+        let extra = unknown(index)
+        return RotationItem(id: extra.id, label: extra.label, argument: nil, status: .unknown)
+    }
+
+    private static func folderItem(_ path: String) -> RotationItem {
+        RotationItem(
+            id: "file:\(path)", label: URL(fileURLWithPath: path).lastPathComponent,
+            argument: path, status: .keep, fromFolder: true)
+    }
+
+    /// What the cycler walks: the list in its stored order, then, with `includeFolder`, the
+    /// folder's images in path order; with no list in use, the folder alone. Empty while
+    /// `selection.json` cannot be read. A wallpaper that is both stored and in the folder is
+    /// listed once, where the list has it.
+    static func rotation(_ s: Situation) -> [RotationItem] {
+        guard let selection = s.selection else { return [] }
+        var items: [RotationItem] = []
+        var seen: Set<String> = []
+        func add(_ item: RotationItem) {
+            if seen.insert(item.id).inserted { items.append(item) }
+        }
+        if s.listInUse { storedItems(selection.entries).forEach(add) }
+        if s.folderRotates { s.folderImages.sorted().map(folderItem).forEach(add) }
+        return items
+    }
+
+    /// The stored entries `select set` can still take, in stored order. Empty with no list in
+    /// use, so the hidden entries of a folder-mode selection are never revived.
+    static func storedArguments(_ s: Situation) -> [String] {
+        guard s.listInUse, let selection = s.selection else { return [] }
+        var seen: Set<String> = []
+        return storedItems(selection.entries).filter { seen.insert($0.id).inserted }
+            .compactMap(\.argument)
+    }
+
+    static func isInRotation(_ id: String, _ s: Situation) -> Bool {
+        rotation(s).contains { $0.id == id }
+    }
+
+    /// The side-list highlight rule's input, kept here so every rule about the rotation
+    /// reads from one place.
+    static func rotationTitle(count: Int, rotating: Bool) -> String {
+        rotating ? "In rotation (\(count))" : "Saved rotation (\(count))"
+    }
+
+    static func rotationHint(count: Int, rotateOn: Bool) -> String {
+        if !rotateOn { return "Turn on Rotate to use it." }
+        return count > 1 ? "Click one to show it now." : "Tick more below to rotate."
+    }
+
+    // MARK: - the whole-folder checkbox
+
+    struct WholeFolder: Equatable {
+        var checked: Bool
+        var enabled: Bool
+        var toolTip: String?
+    }
+
+    static let chooseFolderFirst = "Choose a folder first."
+    static let keepOneHint = "Keep at least one wallpaper in the rotation."
+    static let keepOneToStopFolderHint = "Tick a wallpaper to stop rotating the whole folder."
+
+    static func wholeFolder(_ s: Situation) -> WholeFolder {
+        guard s.canShow else { return WholeFolder(checked: false, enabled: false) }
+        let checked = (s.folderMode) || s.includeFolder
+        if checked {
+            let canStop = s.includeFolder && !storedArguments(s).isEmpty
+            return WholeFolder(
+                checked: true, enabled: canStop, toolTip: canStop ? nil : keepOneToStopFolderHint)
+        }
+        return s.folderSet
+            ? WholeFolder(checked: false, enabled: true)
+            : WholeFolder(checked: false, enabled: false, toolTip: chooseFolderFirst)
+    }
+
+    // MARK: - changes
+
+    /// One CLI call. `done` is what it accomplished once it has, for a report when a later
+    /// step fails; nil for a step that writes nothing the user chose.
+    struct Step: Equatable {
+        var arguments: [String]
+        /// Completes "couldn't …".
+        var does: String
+        var done: String?
+    }
+
+    struct RotationEdit: Equatable {
+        var id: String
+        var joins: Bool
+    }
+
+    /// An action as ordered CLI calls, run one after another; the first failure stops it.
+    struct Change: Equatable {
+        var steps: [Step]
+        /// The key a `show` step puts up, which the window then waits to see.
+        var shows: String?
+        /// The wallpaper that action puts in or takes out of the rotation.
+        var rotationEdit: RotationEdit?
+
+        var commands: [[String]] { steps.map(\.arguments) }
+    }
+
+    enum Decision: Equatable {
+        case run(Change)
+        case blocked(String)
+
+        var change: Change? {
+            if case .run(let change) = self { return change }
+            return nil
+        }
+    }
+
+    static let tooOld = "This wallspan can't show a wallpaper now. Upgrade it, then look again."
+
+    /// What a failed step says, by what was already written: a failure after the list was
+    /// saved must not read as if nothing was.
+    static func report(_ change: Change, failedAt index: Int, error: String) -> String {
+        guard change.steps.indices.contains(index) else { return error }
+        let step = change.steps[index]
+        if let saved = change.steps[..<index].compactMap(\.done).first {
+            return "\(saved), but couldn't \(step.does): \(error)"
+        }
+        return "Couldn't \(step.does): \(error)"
+    }
+
+    private static func selectSet(
+        _ entries: [String], folder: String? = nil, does: String, done: String
+    ) -> Step {
+        Step(arguments: ["select", "set"] + entries + (folder.map { [$0] } ?? []),
+             does: does, done: done)
+    }
+
+    /// `agent install` when Wallspan needs turning on, switching or restarting, as
+    /// `cyclingStep` says, or when the agent predates `show`.
+    private static func cyclingSteps(_ c: Cycling) -> [Step] {
+        var step = cyclingStep(c)
+        if step.install == nil, c.agentStale, c.agentLoaded, c.running {
+            let own = c.agentOnNewerBinary && c.agentProgramExists ? c.agentProgram : nil
+            step = (own ?? c.resolvedBinary, "restart Wallspan")
+        }
+        guard let binary = step.install, let does = step.does else { return [] }
+        return [Step(arguments: ["agent", "install", "--binary", binary], does: does, done: nil)]
+    }
+
+    /// Where a wallpaper has to be written before it can be shown or ticked: `show` alone
+    /// cannot work when `selection.json` is unreadable, or when nothing could run.
+    private static func holdsAlone(_ s: Situation) -> Bool {
+        s.selection == nil || (!s.listInUse && !s.folderSet)
+    }
+
+    /// The `select set` a wallpaper joining the rotation needs, or nil when it needs none.
+    private static func joinStep(_ tile: Tile, _ s: Situation, name: String) -> Step? {
+        let does = "add \(name) to the rotation"
+        let done = "Added \(name) to the rotation"
+        if holdsAlone(s) {
+            return selectSet([tile.argument], does: does, done: "Set \(name) as your wallpaper")
+        }
+        if s.listInUse {
+            let stored = storedArguments(s)
+            return selectSet(stored + (stored.contains(tile.argument) ? [] : [tile.argument]),
+                             does: does, done: done)
+        }
+        return selectSet([tile.argument], folder: "--with-folder", does: does, done: done)
+    }
+
+    static func click(_ tile: Tile, _ s: Situation) -> Decision {
+        guard s.canShow else { return .blocked(tooOld) }
+        guard tile.availability == .ready else { return .blocked(tile.toolTip ?? "") }
+        var steps: [Step] = []
+        var joins = false
+        if holdsAlone(s) {
+            steps.append(joinStep(tile, s, name: tile.name)!)
+        } else if s.cycling.rotateOn, !isInRotation(tile.id, s) {
+            steps.append(joinStep(tile, s, name: tile.name)!)
+            joins = true
+        }
+        steps.append(Step(
+            arguments: ["show", tile.argument], does: "show \(tile.name) now",
+            done: "Showing \(tile.name)"))
+        steps += cyclingSteps(s.cycling)
+        return .run(Change(
+            steps: steps, shows: tile.id,
+            rotationEdit: joins ? RotationEdit(id: tile.id, joins: true) : nil))
+    }
+
+    static func tick(_ tile: Tile, _ s: Situation) -> Decision {
+        guard s.canShow else { return .blocked(tooOld) }
+        guard tile.availability == .ready else { return .blocked(tile.toolTip ?? "") }
+        guard let step = joinStep(tile, s, name: tile.name) else { return .blocked("") }
+        return .run(Change(
+            steps: [step] + cyclingSteps(s.cycling), shows: nil, rotationEdit: RotationEdit(id: tile.id, joins: true)))
+    }
+
+    static func untick(_ id: String, _ s: Situation) -> Decision {
+        guard s.canShow else { return .blocked(tooOld) }
+        let items = rotation(s)
+        guard let item = items.first(where: { $0.id == id }) else {
+            return .blocked("Not in the rotation.")
+        }
+        let does = "take \(item.label) out of the rotation"
+        let done = "Took \(item.label) out of the rotation"
+        let edit = RotationEdit(id: id, joins: false)
+        if s.folderRotates, item.fromFolder || s.folderImages.contains(where: { "file:\($0)" == id }) {
+            let rest = items.filter { $0.id != id }.compactMap(\.argument)
+            guard !rest.isEmpty else { return .blocked(keepOneHint) }
+            return .run(Change(
+                steps: [selectSet(rest, folder: "--without-folder", does: does, done: done)],
+                shows: nil, rotationEdit: edit))
+        }
+        let remaining = items.filter { !$0.fromFolder && $0.id != id }.compactMap(\.argument)
+        if !remaining.isEmpty {
+            return .run(Change(
+                steps: [selectSet(remaining, does: does, done: done)], shows: nil,
+                rotationEdit: edit))
+        }
+        if s.includeFolder, s.folderSet, !s.folderImages.isEmpty {
+            return .run(Change(
+                steps: [selectSet([], folder: "--with-folder", does: does, done: done)],
+                shows: nil, rotationEdit: edit))
+        }
+        return .blocked(keepOneHint)
+    }
+
+    /// Why a tile's tick can't be used: unticking the wallpaper that is the rotation's last
+    /// would leave it empty. Nil when the tile is not in the rotation, or can be taken out.
+    static func tickBlock(_ tile: Tile, _ s: Situation) -> String? {
+        guard isInRotation(tile.id, s) else { return nil }
+        if case .blocked(let why) = untick(tile.id, s) { return why }
+        return nil
+    }
+
+    static func setWholeFolder(_ on: Bool, _ s: Situation) -> Decision {
+        guard s.canShow else { return .blocked(tooOld) }
+        let state = wholeFolder(s)
+        guard state.enabled, state.checked != on else {
+            return .blocked(state.toolTip ?? "")
+        }
+        let entries = storedArguments(s)
+        if !on {
+            return .run(Change(
+                steps: [selectSet(entries, folder: "--without-folder",
+                                  does: "stop rotating the whole folder",
+                                  done: "Stopped rotating the whole folder")],
+                shows: nil, rotationEdit: nil))
+        }
+        var steps = [selectSet(entries, folder: "--with-folder", does: "rotate the whole folder",
+                               done: "Rotating the whole folder")]
+        if s.cycling.paused {
+            steps.append(Step(arguments: ["resume"], does: "turn Rotate on", done: nil))
+        }
+        steps += cyclingSteps(s.cycling)
+        return .run(Change(steps: steps, shows: nil, rotationEdit: nil))
+    }
+
+    // MARK: - the switches
+
+    /// Why the Wallspan switch can't be used, in the menu's words; nil when it can.
+    static func wallspanBlock(_ s: Situation) -> String? {
+        guard s.canShow else { return tooOld }
+        let c = s.cycling
+        if c.running, !c.agentLoaded {
+            return "A `wallspan cycle` running in a terminal is doing this. Stop it there first."
+        }
+        if !c.agentLoaded, !s.folderSet, !s.listInUse { return chooseFolderFirst }
+        return nil
+    }
+
+    static func setWallspan(_ on: Bool, _ s: Situation) -> Decision {
+        if let why = wallspanBlock(s) { return .blocked(why) }
+        if !on {
+            return .run(Change(
+                steps: [Step(arguments: ["agent", "uninstall"], does: "turn Wallspan off",
+                             done: nil)], shows: nil, rotationEdit: nil))
+        }
+        var steps = cyclingSteps(s.cycling)
+        if steps.isEmpty, !s.cycling.agentLoaded {
+            steps = [Step(
+                arguments: ["agent", "install", "--binary", s.cycling.resolvedBinary],
+                does: "turn Wallspan on", done: nil)]
+        }
+        return .run(Change(steps: steps, shows: nil, rotationEdit: nil))
+    }
+
+    static func setRotate(_ on: Bool, _ s: Situation) -> Decision {
+        guard s.canShow else { return .blocked(tooOld) }
+        return .run(Change(
+            steps: [Step(arguments: [on ? "resume" : "pause"],
+                         does: on ? "turn Rotate on" : "turn Rotate off", done: nil)],
+            shows: nil, rotationEdit: nil))
+    }
+
+    static let intervalPresets: [(title: String, flag: String)] = [
+        ("5 minutes", "5m"), ("15 minutes", "15m"), ("30 minutes", "30m"),
+        ("1 hour", "1h"), ("4 hours", "4h"), ("1 day", "1d"),
+    ]
+
+    static func setInterval(_ flag: String, _ s: Situation) -> Decision {
+        guard s.canShow else { return .blocked(tooOld) }
+        return .run(Change(
+            steps: [Step(arguments: ["config", "set", "--interval", flag],
+                         does: "change the interval", done: nil)],
+            shows: nil, rotationEdit: nil))
+    }
+
+    /// The preset whose length is `seconds`, or nil for a hand-set interval.
+    static func presetFlag(forSeconds seconds: Double) -> String? {
+        let units: [Character: Double] = ["s": 1, "m": 60, "h": 3600, "d": 86400]
+        return intervalPresets.first { preset in
+            guard let unit = preset.flag.last, let scale = units[unit],
+                  let n = Double(preset.flag.dropLast()) else { return false }
+            return n * scale == seconds
+        }?.flag
+    }
+
+    static func nextEnabled(_ s: Situation) -> Bool {
+        s.canShow && s.cycling.wallspanOn && rotation(s).count > 1
+    }
+
+    static func next(_ s: Situation) -> Decision {
+        guard nextEnabled(s) else { return .blocked("") }
+        return .run(Change(
+            steps: [Step(arguments: ["next"], does: "change the wallpaper", done: nil)],
+            shows: nil, rotationEdit: nil))
+    }
+
+    static func setFolder(_ path: String) -> Change {
+        Change(steps: [Step(arguments: ["config", "set", "--dir", path],
+                            does: "set the folder", done: nil)],
+               shows: nil, rotationEdit: nil)
+    }
+
+    /// The stage's status line.
+    static func statusLine(_ s: Situation, intervalSeconds: Double) -> String {
+        guard s.cycling.wallspanOn else { return "Wallspan is off" }
+        let count = rotation(s).count
+        if s.cycling.rotateOn, count > 1 { return "Rotating \(count), \(every(intervalSeconds))" }
+        return "Stays up on every desktop"
+    }
+
+    static let offBanner = "Wallspan is off, so new desktops won’t get this wallpaper. "
+        + "Choosing a wallpaper turns it back on."
+
+    /// What Wallspan does about itself so a chosen wallpaper is held up and follows Spaces.
+    static func cyclingStep(_ c: Cycling) -> (install: String?, does: String?) {
         if c.agentLoaded {
             if c.running {
                 if c.agentProgramExists, c.agentOnResolvedBinary || c.agentOnNewerBinary {
-                    return (nil, nil, "Takes effect within about 5 seconds.")
+                    return (nil, nil)
                 }
-                return (c.resolvedBinary, "Switch Cycling to This Copy",
-                        "Background cycling runs another copy of wallspan, which ignores chosen "
-                        + "lists; applying switches it to this copy.")
+                return (c.resolvedBinary, "switch Wallspan to this copy of wallspan")
             }
             let program = (c.agentProgramExists && c.agentOnNewerBinary) ? c.agentProgram : nil
-            return (program ?? c.resolvedBinary, "Restart Cycling",
-                    "Background cycling is set up but not running; applying restarts it.")
+            return (program ?? c.resolvedBinary, "restart Wallspan")
         }
-        if c.running {
-            return (nil, nil, "A wallspan cycle in a terminal is running; it picks this up "
-                + "within about 5 seconds.")
-        }
-        return (c.resolvedBinary, "Turn On Cycling",
-                "Wallspan keeps this up with background cycling, which keeps running after you "
-                + "quit Wallspan and across logins.")
+        if c.running { return (nil, nil) }
+        return (c.resolvedBinary, "turn Wallspan on")
     }
 
-    // MARK: - after Apply
+    /// Whether the agent started before its binary was last written, so it predates `show`.
+    static func agentStartedBeforeBinary(started: Date?, binaryModified: Date?) -> Bool {
+        guard let started, let binaryModified else { return false }
+        return started < binaryModified
+    }
 
-    /// Why the cycler has not picked the choice up, once the wait is over; nil when it has.
-    static func outcome(
-        expected: String, status: Contract.Status?, agentLoaded: Bool
-    ) -> String? {
-        guard let status else { return "Cycling has not picked this up yet." }
-        if status.running, status.source == expected { return nil }
-        if status.running, !agentLoaded, status.source == "folder", expected == "selection" {
-            return "The wallspan cycle in the terminal was started with a folder, so it keeps "
-                + "cycling that folder. Stop it there, then apply again."
+    // MARK: - what is up now
+
+    /// The tile id of what is on screen: what `show` put up, else the one whose file
+    /// `currentImage` names.
+    static func currentID(showing: String?, currentImage: String?, tiles: [Tile]) -> String? {
+        if let showing, !showing.isEmpty {
+            if showing.hasPrefix("file:") {
+                return "file:\(normalized(String(showing.dropFirst(5))))"
+            }
+            return showing
         }
-        var text = "Cycling has not picked this up yet."
-        if let error = status.lastError { text += " \(error)" }
-        return text
+        guard let currentImage, currentImage.hasPrefix("/") else { return nil }
+        let path = normalized(currentImage)
+        return tiles.first { $0.filePath.map(normalized) == path }?.id
+    }
+
+    // MARK: - what a tile offers
+
+    struct TileActions: Equatable {
+        var show: Bool
+        var tick: Bool
+        var download: Bool
+        var cancel: Bool
+    }
+
+    /// The actions VoiceOver and the context menu may offer for a tile.
+    static func tileActions(_ tile: Tile, downloadBusy: Bool) -> TileActions {
+        var offered = false
+        switch tile.download {
+        case .offered, .failed: offered = true
+        case .none, .inProgress: break
+        }
+        let ready = tile.availability == .ready
+        return TileActions(
+            show: ready, tick: ready && tile.canTick,
+            download: offered && !downloadBusy, cancel: tile.download == .inProgress)
+    }
+
+    // MARK: - what a tile shows over its picture
+
+    /// What sits on the bottom of a tile's picture while the wallpaper is not downloaded.
+    /// Drawn over the image, so no state changes the tile's height.
+    enum TileOverlay: Equatable {
+        case notDownloaded
+        case offer(label: String)
+        case failed(message: String, retry: String)
+        /// `fraction` is nil while verifying.
+        case progress(text: String, fraction: Double?)
+    }
+
+    static func overlay(
+        for tile: Tile, offerBytes: Int?, fraction: Double, verifying: Bool
+    ) -> TileOverlay? {
+        guard tile.availability == .notDownloaded else { return nil }
+        func label(_ bytes: Int?) -> String {
+            bytes.map { "Download · \(megabytes($0)) MB" } ?? "Download"
+        }
+        switch tile.download {
+        case .none:
+            return .notDownloaded
+        case .offered(let bytes):
+            return .offer(label: label(bytes))
+        case .failed(let message):
+            return .failed(message: message, retry: label(offerBytes))
+        case .inProgress:
+            return verifying
+                ? .progress(text: "Verifying…", fraction: nil)
+                : .progress(text: "Downloading \(percent(fraction))%", fraction: fraction)
+        }
+    }
+
+    // MARK: - taking the wallpaper that is up out of the rotation
+
+    /// The wallpaper to show while the cycler moves on from `id`, which an edit is taking out
+    /// of the rotation: the rotation's first other one that can be shown, as in the mockup.
+    /// The cycler's own pick replaces it once it has applied one.
+    static func nextUp(afterRemoving id: String, from items: [RotationItem], tiles: [Tile]) -> String? {
+        items.first { item in
+            guard item.id != id, item.status == .keep else { return false }
+            guard let tile = tiles.first(where: { $0.id == item.id }) else { return item.id.hasPrefix("file:") }
+            return tile.availability == .ready
+        }?.id
+    }
+
+    /// True once what is on screen is no longer `id`.
+    static func hasLeft(_ id: String, showing: String?, currentImage: String?, tiles: [Tile]) -> Bool {
+        currentID(showing: showing, currentImage: currentImage, tiles: tiles) != id
+    }
+
+    // MARK: - the stage
+
+    struct Stage: Equatable {
+        /// Each display's rectangle in points, top-left origin.
+        var panels: [CGRect]
+        /// Where the wallpaper is drawn, clipped to each panel.
+        var union: CGRect
+    }
+
+    /// The displays as they sit in the room, scaled to fit `size`. One rectangle when the
+    /// layout has no usable display.
+    static func stage(_ displays: [Contract.Display], fitting size: CGSize) -> Stage {
+        let usable = displays.filter { $0.widthMM > 0 && $0.heightMM > 0 }
+        guard size.width > 0, size.height > 0 else { return Stage(panels: [], union: .zero) }
+        guard !usable.isEmpty else {
+            let box = fit(CGSize(width: 16, height: 10), in: size)
+            return Stage(panels: [box], union: box)
+        }
+        let minX = usable.map(\.originX).min()!
+        let maxX = usable.map { $0.originX + $0.widthMM }.max()!
+        let minY = usable.map(\.originY).min()!
+        let maxY = usable.map { $0.originY + $0.heightMM }.max()!
+        let width = maxX - minX, height = maxY - minY
+        let scale = min(size.width / width, size.height / height)
+        let inset = CGPoint(x: (size.width - width * scale) / 2, y: (size.height - height * scale) / 2)
+        // The CLI's y runs up; the stage's runs down.
+        let panels = usable.map { d in
+            CGRect(x: inset.x + (d.originX - minX) * scale,
+                   y: inset.y + (maxY - d.originY - d.heightMM) * scale,
+                   width: d.widthMM * scale, height: d.heightMM * scale)
+        }
+        return Stage(panels: panels,
+                     union: CGRect(x: inset.x, y: inset.y, width: width * scale, height: height * scale))
+    }
+
+    private static func fit(_ ratio: CGSize, in size: CGSize) -> CGRect {
+        let scale = min(size.width / ratio.width, size.height / ratio.height)
+        let w = ratio.width * scale, h = ratio.height * scale
+        return CGRect(x: (size.width - w) / 2, y: (size.height - h) / 2, width: w, height: h)
+    }
+
+    // MARK: - the side list
+
+    /// The section the side list highlights: the last whose top has reached `threshold`
+    /// from the top of the page, and the last section once the page is scrolled to the end.
+    static func activeSection(
+        tops: [(Section, CGFloat)], atEnd: Bool, threshold: CGFloat = 80
+    ) -> Section? {
+        if atEnd, let last = tops.last { return last.0 }
+        var active = tops.first?.0
+        for (section, top) in tops where top <= threshold { active = section }
+        return active
     }
 
     // MARK: - menu
@@ -478,8 +856,9 @@ enum WallpaperChoice {
 
     static func percent(_ fraction: Double) -> Int { Int((fraction * 100).rounded(.down)) }
 
-    /// A CLI that predates `select` cannot keep or rotate a chosen list.
-    static func canSelect(_ version: Contract.Version) -> Bool { version.supports("select") }
+    /// A CLI without `show` accepts `--with-folder` and ignores it, so it cannot drive this
+    /// window at all; the window stays read-only until it is upgraded.
+    static func canShow(_ version: Contract.Version) -> Bool { version.supports("show") }
 
     // MARK: - text
 

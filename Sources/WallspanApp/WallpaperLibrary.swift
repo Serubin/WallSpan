@@ -11,10 +11,16 @@ final class WallpaperLibrary: ObservableObject {
         case unknown, noFolder, unsupported, failed(String), loaded(Contract.Folder)
     }
 
-    enum ApplyState: Equatable {
-        case idle, applying, waiting, done(String), failed(String)
+    /// What the last action has to say, shown under the controls.
+    enum Notice: Equatable {
+        case info(String), failure(String)
+    }
 
-        var isBusy: Bool { self == .applying || self == .waiting }
+    /// What is up now, for the stage.
+    struct CurrentWallpaper: Equatable {
+        var name: String
+        /// Files to decode a preview from, best first.
+        var sources: [String]
     }
 
     struct ActiveDownload: Equatable {
@@ -36,6 +42,7 @@ final class WallpaperLibrary: ObservableObject {
     @Published private(set) var resolution: BinaryResolver.Resolution?
     @Published private(set) var status: Contract.Status?
     @Published private(set) var agent: Contract.Agent?
+    @Published private(set) var layout: Contract.Layout?
     @Published private(set) var cycling = WallpaperChoice.Cycling()
 
     // MARK: - what the CLI says
@@ -43,13 +50,22 @@ final class WallpaperLibrary: ObservableObject {
     @Published private(set) var config: Contract.Config?
     @Published private(set) var systemList: [Contract.SystemWallpaper]?
     @Published private(set) var systemFailure: String?
-    @Published private(set) var folder: FolderState = .unknown
+    @Published private(set) var folder: FolderState = .unknown {
+        didSet {
+            if case .loaded(let loaded) = folder {
+                folderImagePaths = loaded.images.map { WallpaperChoice.normalized($0.path) }
+            } else {
+                folderImagePaths = []
+            }
+        }
+    }
+    /// The folder's images, normalized once per load rather than per use.
+    private var folderImagePaths: [String] = []
     @Published private(set) var selection: Contract.Selection?
-    /// Set when `selection.json` cannot be read; Apply replaces it.
+    /// Set when `selection.json` cannot be read; choosing a wallpaper replaces it.
     @Published private(set) var selectionProblem: String?
     @Published private(set) var didLoad = false
     @Published private(set) var tiles: [WallpaperChoice.Tile] = []
-    @Published private(set) var extras: [WallpaperChoice.Extra] = []
 
     // MARK: - downloads
 
@@ -58,14 +74,18 @@ final class WallpaperLibrary: ObservableObject {
     @Published private(set) var download: ActiveDownload?
     @Published var consent: Consent?
 
-    // MARK: - the user's choice
+    // MARK: - the user's actions
 
-    @Published var mode: WallpaperChoice.Mode = .ticked
-    @Published private(set) var ticked: Set<String> = []
-    @Published private(set) var apply: ApplyState = .idle
+    /// True only while an action's CLI steps run, which is normally well under a second.
+    @Published private(set) var busy = false
+    @Published private(set) var notice: Notice?
+    /// What the user just chose to show, until the cycler says what it put up.
+    @Published private(set) var shownID: String?
+    /// Ticks the user just made, until the reload confirms them.
+    @Published private(set) var pendingTicks: [String: Bool] = [:]
 
     var onDownloadChange: (() -> Void)?
-    /// Asks the controller to re-read status, so the menu follows an Apply.
+    /// Asks the controller to re-read status, so the menu follows an action.
     var onRefresh: (() -> Void)?
     var onLookAgain: (() -> Void)?
     var upgradeCommands: () -> [String] = { [] }
@@ -77,9 +97,8 @@ final class WallpaperLibrary: ObservableObject {
     private var transfer: SystemDownloader.Transfer?
     private var didSweepDownloads = false
     private var reloadGeneration = 0
-    private var needsSeed = true
-    /// The user has changed ticks or source since the last seed, so a reload must not undo it.
-    private var hasEdits = false
+    /// Bumped by every action, so a poll left over from an earlier one reports nothing.
+    private var actionGeneration = 0
     private var windowIsOpen = false
     private var loadedFolderKey: String?
 
@@ -90,15 +109,17 @@ final class WallpaperLibrary: ObservableObject {
     // MARK: - capabilities
 
     var version: Contract.Version? { resolution?.version }
-    var canSelect: Bool { version.map(WallpaperChoice.canSelect) ?? false }
+    /// Without `show` the window only looks: the CLI would accept the flags and ignore them.
+    var canShow: Bool { version.map(WallpaperChoice.canShow) ?? false }
+    private var hasSelect: Bool { version?.supports("select") ?? false }
     private var hasSystem: Bool { version?.supports("system") ?? false }
     private var hasFolderList: Bool { version?.supports("folder") ?? false }
 
-    /// Why Apply and the ticks are off, when the CLI this app runs is too old.
+    /// Why the controls are off, when the CLI this app runs is too old.
     var oldCLIBanner: String? {
-        guard let resolution, !canSelect else { return nil }
+        guard let resolution, !canShow else { return nil }
         return "The wallspan this app runs (\(resolution.url.path), \(resolution.version.version)) "
-            + "can't keep or rotate chosen wallpapers."
+            + "can't show a chosen wallpaper or keep one on every desktop."
     }
 
     var menuTitle: String {
@@ -109,31 +130,65 @@ final class WallpaperLibrary: ObservableObject {
 
     var folderTiles: [WallpaperChoice.Tile] { tiles.filter { $0.section == .folder } }
 
-    var inputs: WallpaperChoice.Inputs {
-        var name: String?
-        var count: Int?
-        if case .loaded(let loaded) = folder {
-            name = URL(fileURLWithPath: loaded.directory).lastPathComponent
-            count = loaded.images.count
-        } else if let directory = status?.playlistDirectory ?? config?.playlistDirectory {
-            name = URL(fileURLWithPath: directory).lastPathComponent
-            count = status?.imageCount ?? config?.imageCount
-        }
-        return WallpaperChoice.Inputs(
-            mode: mode, tiles: tiles, extras: extras, ticked: ticked, folderName: name,
-            folderImageCount: count,
-            intervalSeconds: status?.intervalSeconds ?? config?.intervalSeconds ?? 900,
-            shuffle: config?.shuffle ?? true, downloading: download?.name,
-            canSelect: canSelect, cycling: cycling)
+    var folderPath: String? {
+        selection?.folderPath ?? status?.playlistDirectory ?? config?.playlistDirectory
     }
 
-    var summary: WallpaperChoice.Summary { WallpaperChoice.summarize(inputs) }
+    var situation: WallpaperChoice.Situation {
+        WallpaperChoice.Situation(
+            canShow: canShow, selection: selectionProblem == nil ? selection : nil,
+            folderSet: folderPath != nil, folderImages: folderImagePaths, tiles: tiles,
+            cycling: cycling)
+    }
+
+    var rotation: [WallpaperChoice.RotationItem] { WallpaperChoice.rotation(situation) }
+
+    func isInRotation(_ id: String) -> Bool {
+        pendingTicks[id] ?? rotation.contains { $0.id == id }
+    }
+
+    /// The tile a strip item stands for; a file outside the folder gets one made for it.
+    func tile(for item: WallpaperChoice.RotationItem) -> WallpaperChoice.Tile? {
+        if let tile = tiles.first(where: { $0.id == item.id }) { return tile }
+        guard item.status == .keep, let argument = item.argument, argument.hasPrefix("/") else {
+            return nil
+        }
+        return WallpaperChoice.folderTiles(from: [.init(path: argument)]).first
+    }
+
+    var intervalSeconds: Double { status?.intervalSeconds ?? config?.intervalSeconds ?? 900 }
+
+    /// The tile id of what is up now.
+    var currentID: String? {
+        shownID ?? WallpaperChoice.currentID(
+            showing: status?.showing, currentImage: status?.currentImage, tiles: tiles)
+    }
+
+    var current: CurrentWallpaper? {
+        if let id = currentID, let tile = tiles.first(where: { $0.id == id }) {
+            return CurrentWallpaper(
+                name: tile.name, sources: [tile.thumbnailPath, tile.filePath].compactMap { $0 })
+        }
+        if let id = currentID, id.hasPrefix("file:") {
+            let path = String(id.dropFirst(5))
+            return CurrentWallpaper(
+                name: URL(fileURLWithPath: path).lastPathComponent, sources: [path])
+        }
+        if let image = status?.currentImage {
+            return CurrentWallpaper(
+                name: HeaderTitle.title(currentImage: image, currentEntry: status?.currentEntry),
+                sources: [image])
+        }
+        return nil
+    }
 
     /// Why the cycler skipped a chosen wallpaper, by tile id.
     var skipped: [String: String] {
         Dictionary(
             (status?.skipped ?? []).map { ($0.entry, $0.problem) }, uniquingKeysWith: { a, _ in a })
     }
+
+    var statusLine: String { WallpaperChoice.statusLine(situation, intervalSeconds: intervalSeconds) }
 
     // MARK: - feeding
 
@@ -153,15 +208,15 @@ final class WallpaperLibrary: ObservableObject {
         selection = nil
         selectionProblem = nil
         loadedFolderKey = nil
-        needsSeed = true
         rebuildTiles()
         recomputeCycling()
         if windowIsOpen { reload() }
     }
 
-    func update(status: Contract.Status?, agent: Contract.Agent?) {
+    func update(status: Contract.Status?, agent: Contract.Agent?, layout: Contract.Layout?) {
         self.status = status
         self.agent = agent
+        self.layout = layout
         recomputeCycling()
         // A new folder or a change in what it holds, made from the menu or a terminal.
         if windowIsOpen, status != nil, folderKey != loadedFolderKey { reload() }
@@ -188,6 +243,9 @@ final class WallpaperLibrary: ObservableObject {
                 }
             }
         }
+        c.agentStale = WallpaperChoice.agentStartedBeforeBinary(
+            started: (agent?.pid ?? status?.pid).flatMap(AgentProcess.startTime),
+            binaryModified: resolution.flatMap { AgentProcess.modified($0.url) })
         cycling = c
     }
 
@@ -195,14 +253,15 @@ final class WallpaperLibrary: ObservableObject {
 
     func windowDidOpen() {
         windowIsOpen = true
-        needsSeed = true
-        hasEdits = false
-        if !apply.isBusy { apply = .idle }
+        notice = nil
         reload()
     }
 
     func windowDidClose() {
         windowIsOpen = false
+        // Any wait for the cycler ends with the window.
+        actionGeneration += 1
+        shownID = nil
         ThumbnailLoader.shared.purge()
     }
 
@@ -234,7 +293,7 @@ final class WallpaperLibrary: ObservableObject {
             }
             var selection: Contract.Selection?
             var selectionProblem: String?
-            if WallpaperChoice.canSelect(version) {
+            if version.supports("select") {
                 do { selection = try runner.selection() } catch {
                     selectionProblem = error.localizedDescription
                 }
@@ -262,12 +321,12 @@ final class WallpaperLibrary: ObservableObject {
         self.selectionProblem = selectionProblem
         self.config = config ?? self.config
         didLoad = true
+        if !busy { pendingTicks = [:] }
         if let list {
             for wallpaper in list where wallpaper.local { downloadFailures[wallpaper.name] = nil }
             loadCatalogue(for: list)
         }
         rebuildTiles()
-        seedIfNeeded()
     }
 
     /// Reads Apple's catalogue off the main thread, then works out which entries can be
@@ -302,104 +361,241 @@ final class WallpaperLibrary: ObservableObject {
             built += WallpaperChoice.folderTiles(from: loaded.images)
         }
         tiles = built
-        extras = WallpaperChoice.partition(entries: selection?.entries ?? [], tiles: built).extras
-    }
-
-    private func seedIfNeeded() {
-        guard needsSeed else { return }
-        needsSeed = false
-        hasEdits = false
-        let entries = selection?.entries ?? []
-        ticked = WallpaperChoice.partition(entries: entries, tiles: tiles).ticked
-        let hasFolder = status?.playlistDirectory != nil || config?.playlistDirectory != nil
-        mode = (selection?.active == true && !entries.isEmpty) || !hasFolder ? .ticked : .folder
     }
 
     // MARK: - choosing
 
-    func isTicked(_ id: String) -> Bool { ticked.contains(id) }
+    func click(_ tile: WallpaperChoice.Tile) { run(WallpaperChoice.click(tile, situation)) }
 
-    /// An untick always works; a tick needs a wallpaper the CLI would accept.
-    func toggle(_ id: String) {
-        guard canSelect else { return }
-        if ticked.contains(id) {
-            ticked.remove(id)
+    func tick(_ tile: WallpaperChoice.Tile) {
+        if isInRotation(tile.id) {
+            // Joined a moment ago and not read back yet: nothing to take out.
+            guard rotation.contains(where: { $0.id == tile.id }) else { return }
+            untick(tile.id)
         } else {
-            let tickable = tiles.first { $0.id == id }?.canTick
-                ?? extras.contains { $0.id == id && $0.status == .keep }
-            guard tickable else { return }
-            ticked.insert(id)
-            mode = .ticked
+            run(WallpaperChoice.tick(tile, situation))
         }
-        hasEdits = true
-        if !apply.isBusy { apply = .idle }
     }
 
-    func setMode(_ mode: WallpaperChoice.Mode) {
-        self.mode = mode
-        hasEdits = true
-        if !apply.isBusy { apply = .idle }
+    /// Taking out the wallpaper that is up makes the cycler move on; the next one in the
+    /// rotation goes up here at once, and the window then follows what the cycler really chose.
+    func untick(_ id: String) {
+        let situation = self.situation
+        guard case .run(let change) = WallpaperChoice.untick(id, situation) else {
+            run(WallpaperChoice.untick(id, situation))
+            return
+        }
+        // With nothing running there is no cycler to move on.
+        guard currentID == id, cycling.running else {
+            start(change)
+            return
+        }
+        let next = WallpaperChoice.nextUp(
+            afterRemoving: id, from: WallpaperChoice.rotation(situation), tiles: tiles)
+        start(change, leaving: id, next: next)
     }
 
-    // MARK: - applying
+    /// Why a tile's tick, or a strip item's ×, can't be used now; nil when it can.
+    func untickBlock(_ id: String, in situation: WallpaperChoice.Situation) -> String? {
+        if case .blocked(let why) = WallpaperChoice.untick(id, situation) { return why }
+        return nil
+    }
 
-    func applyChoice() {
-        let summary = self.summary
-        guard !apply.isBusy, summary.canApply, let plan = summary.plan, let resolution else { return }
-        apply = .applying
-        hasEdits = false
+    /// Why a tile's tick, T key, menu item and VoiceOver action are off; nil when they work.
+    func tickBlock(_ tile: WallpaperChoice.Tile) -> String? {
+        guard pendingTicks[tile.id] == nil else { return nil }
+        return WallpaperChoice.tickBlock(tile, situation)
+    }
+
+    var wholeFolder: WallpaperChoice.WholeFolder { WallpaperChoice.wholeFolder(situation) }
+    var wallspanBlock: String? { WallpaperChoice.wallspanBlock(situation) }
+    var nextEnabled: Bool { WallpaperChoice.nextEnabled(situation) }
+
+    func setWholeFolder(_ on: Bool) { run(WallpaperChoice.setWholeFolder(on, situation)) }
+    func setWallspan(_ on: Bool) { run(WallpaperChoice.setWallspan(on, situation)) }
+    func setRotate(_ on: Bool) { run(WallpaperChoice.setRotate(on, situation)) }
+    func setInterval(_ flag: String) { run(WallpaperChoice.setInterval(flag, situation)) }
+    func next() { run(WallpaperChoice.next(situation)) }
+
+    func setFolder(_ path: String) {
+        guard canShow else { return }
+        start(WallpaperChoice.setFolder(path))
+    }
+
+    private func run(_ decision: WallpaperChoice.Decision) {
+        switch decision {
+        case .run(let change): start(change)
+        case .blocked(let why): if !why.isEmpty { notice = .failure(why) }
+        }
+    }
+
+    // MARK: - running a change
+
+    /// One action at a time on the CLI queue, its steps in order; the first failure stops it.
+    private func start(
+        _ change: WallpaperChoice.Change, leaving: String? = nil, next: String? = nil
+    ) {
+        guard !busy, let resolution else { return }
+        busy = true
+        notice = nil
+        actionGeneration += 1
+        let generation = actionGeneration
+        if let edit = change.rotationEdit { pendingTicks[edit.id] = edit.joins }
+        shownID = change.shows ?? (leaving != nil ? next : nil)
+
         let runner = resolution.runner
         queue.async { [weak self] in
-            var failure: String?
-            do {
-                switch plan.selection {
-                case .list(let entries): try runner.setSelection(entries)
-                case .folder: try runner.selectFolder()
+            var failure: (index: Int, error: String)?
+            for (index, step) in change.steps.enumerated() {
+                let slow = step.arguments.starts(with: ["agent", "install"])
+                do { try runner.run(step.arguments, timeout: slow ? 60 : 30) } catch {
+                    failure = (index, error.localizedDescription)
+                    break
                 }
-                if plan.resume { try runner.resume() }
-                if let binary = plan.installBinary { try runner.installAgent(binary: binary) }
-            } catch {
-                failure = error.localizedDescription
             }
             DispatchQueue.main.async {
-                guard let self else { return }
-                if let failure {
-                    self.finishApply(.failed("Could not apply: \(failure)"))
-                } else {
-                    self.apply = .waiting
-                    self.waitForCycler(expected: plan.expectedSource, runner: runner, attempt: 0)
-                }
+                self?.finish(change, failure: failure, generation: generation, runner: runner,
+                             leaving: leaving)
             }
         }
     }
 
-    /// Polls for up to 7 s until the cycler reports it is running what was applied.
-    private func waitForCycler(expected: String, runner: CLIRunner, attempt: Int) {
+    private func finish(
+        _ change: WallpaperChoice.Change, failure: (index: Int, error: String)?,
+        generation: Int, runner: CLIRunner, leaving: String?
+    ) {
+        busy = false
+        onRefresh?()
+        if let failure {
+            notice = .failure(WallpaperChoice.report(change, failedAt: failure.index, error: failure.error))
+            pendingTicks = [:]
+            // What is up is whatever the cycler says, not what was asked for.
+            shownID = nil
+            reload()
+            return
+        }
+        reload()
+        if let key = change.shows {
+            let name = tiles.first { $0.id == key }?.name ?? key
+            poll(key: key, name: name, generation: generation, runner: runner,
+                 deadline: Date().addingTimeInterval(Self.pollSeconds), restarted: false)
+        } else if let id = leaving {
+            pollLeaving(id: id, generation: generation, runner: runner,
+                        deadline: Date().addingTimeInterval(Self.pollSeconds))
+        }
+    }
+
+    // MARK: - waiting for the cycler
+
+    private static let pollSeconds: TimeInterval = 7
+
+    /// Polls `status` for up to 7 s until the cycler reports what was shown. It holds nothing,
+    /// so the user can click again at once; a newer action makes this one report nothing.
+    private func poll(
+        key: String, name: String, generation: Int, runner: CLIRunner, deadline: Date,
+        restarted: Bool
+    ) {
         queue.asyncAfter(deadline: .now() + 0.5) { [weak self] in
             let status = try? runner.status()
             let agent = try? runner.agent()
             DispatchQueue.main.async {
-                guard let self else { return }
+                guard let self, generation == self.actionGeneration,
+                      runner.binary == self.resolution?.url else { return }
                 if let status { self.status = status }
                 if let agent { self.agent = agent }
                 self.recomputeCycling()
-                let reason = WallpaperChoice.outcome(
-                    expected: expected, status: status, agentLoaded: agent?.loaded == true)
-                if reason == nil {
-                    self.finishApply(.done("Applied."))
-                } else if attempt >= 13 {
-                    self.finishApply(.failed(reason ?? ""))
+                let up = status.map {
+                    WallpaperChoice.currentID(
+                        showing: $0.showing, currentImage: $0.currentImage, tiles: self.tiles) == key
+                } ?? false
+                if up {
+                    self.shownID = nil
+                    self.onRefresh?()
+                    self.reload()
+                } else if Date() < deadline {
+                    self.poll(key: key, name: name, generation: generation, runner: runner,
+                              deadline: deadline, restarted: restarted)
                 } else {
-                    self.waitForCycler(expected: expected, runner: runner, attempt: attempt + 1)
+                    self.pollEnded(key: key, name: name, generation: generation, runner: runner,
+                                   status: status, restarted: restarted)
                 }
             }
         }
     }
 
-    /// A failed Apply keeps the user's ticks, so they can fix the problem and try again.
-    private func finishApply(_ state: ApplyState) {
-        apply = state
-        if case .done = state { needsSeed = !hasEdits }
+    /// Polls `status` for up to 7 s until the cycler has put something other than `id` up.
+    private func pollLeaving(id: String, generation: Int, runner: CLIRunner, deadline: Date) {
+        queue.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+            let status = try? runner.status()
+            DispatchQueue.main.async {
+                guard let self, generation == self.actionGeneration,
+                      runner.binary == self.resolution?.url else { return }
+                if let status { self.status = status }
+                let left = status.map {
+                    WallpaperChoice.hasLeft(
+                        id, showing: $0.showing, currentImage: $0.currentImage, tiles: self.tiles)
+                } ?? false
+                if left {
+                    self.shownID = nil
+                } else if Date() < deadline {
+                    self.pollLeaving(id: id, generation: generation, runner: runner, deadline: deadline)
+                    return
+                } else {
+                    self.shownID = nil
+                    let name = self.tiles.first { $0.id == id }?.name ?? id
+                    var text = "Wallspan hasn't moved on from \(name) yet."
+                    if let error = status?.lastError { text += " \(error)" }
+                    self.notice = .failure(text)
+                }
+                self.onRefresh?()
+                self.reload()
+            }
+        }
+    }
+
+    /// An agent that predates `show` never sets `showing`; it is restarted once, then the
+    /// message names what to do.
+    private func pollEnded(
+        key: String, name: String, generation: Int, runner: CLIRunner,
+        status: Contract.Status?, restarted: Bool
+    ) {
+        let agentRunning = status?.running == true && agent?.loaded == true
+        if !restarted, agentRunning, status?.showing == nil, skipped[key] == nil {
+            let own = cycling.agentOnNewerBinary && cycling.agentProgramExists
+                ? cycling.agentProgram : nil
+            let binary = own ?? cycling.resolvedBinary
+            notice = .info("Restarting Wallspan…")
+            queue.async { [weak self] in
+                var failure: String?
+                do { try runner.run(["agent", "install", "--binary", binary], timeout: 60) } catch {
+                    failure = error.localizedDescription
+                }
+                DispatchQueue.main.async {
+                    guard let self, generation == self.actionGeneration else { return }
+                    if let failure {
+                        self.shownID = nil
+                        self.notice = .failure("Couldn't restart Wallspan: \(failure)")
+                    } else {
+                        self.poll(key: key, name: name, generation: generation, runner: runner,
+                                  deadline: Date().addingTimeInterval(Self.pollSeconds),
+                                  restarted: true)
+                    }
+                }
+            }
+            return
+        }
+        shownID = nil
+        var text: String
+        if skipped[key] == nil, restarted || (agentRunning && status?.showing == nil) {
+            text = "Wallspan didn't put this up. Turn Wallspan off and on again, or run "
+                + "`wallspan agent install`."
+        } else if let problem = skipped[key] {
+            text = "Wallspan couldn't put \(name) up: \(problem)."
+        } else {
+            text = "Wallspan hasn't put \(name) up yet."
+        }
+        if let error = status?.lastError { text += " \(error)" }
+        notice = .failure(text)
         onRefresh?()
         reload()
     }

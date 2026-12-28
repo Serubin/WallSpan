@@ -175,6 +175,39 @@ final class ContractTests: XCTestCase {
         XCTAssertTrue(older.skipped.isEmpty)
     }
 
+    func testStatusAndSelectionDecodeWithAndWithoutShowFields() throws {
+        let newer = try XCTUnwrap(envelope(Contract.Status.self, key: "status", #"""
+        {"schema":1,"status":{"running":true,"showing":"system:Sonoma","includeFolder":true}}
+        """#).payload)
+        XCTAssertEqual(newer.showing, "system:Sonoma")
+        XCTAssertTrue(newer.includeFolder)
+        let older = try XCTUnwrap(envelope(Contract.Status.self, key: "status",
+                                           #"{"schema":1,"status":{"running":true}}"#).payload)
+        XCTAssertNil(older.showing)
+        XCTAssertFalse(older.includeFolder)
+        let nulled = try XCTUnwrap(envelope(Contract.Status.self, key: "status",
+                                            #"{"schema":1,"status":{"showing":null,"includeFolder":null}}"#).payload)
+        XCTAssertNil(nulled.showing)
+        XCTAssertFalse(nulled.includeFolder)
+
+        let full = try XCTUnwrap(envelope(Contract.Selection.self, key: "selection", #"""
+        {"schema":1,"selection":{"active":true,"includeFolder":true,"folderPath":"/P",
+         "showing":{"kind":"file","path":"/P/a.png"},"showingSince":"2026-12-27T19:00:00.000Z",
+         "entries":[{"kind":"system","name":"Sonoma"}]}}
+        """#).payload)
+        XCTAssertTrue(full.includeFolder)
+        XCTAssertEqual(full.folderPath, "/P")
+        XCTAssertEqual(full.showing?.path, "/P/a.png")
+        XCTAssertEqual(full.entries.count, 1)
+        let legacy = try XCTUnwrap(envelope(Contract.Selection.self, key: "selection", #"""
+        {"schema":1,"selection":{"active":true,"entries":[{"kind":"system","name":"Sonoma"}]}}
+        """#).payload)
+        XCTAssertFalse(legacy.includeFolder)
+        XCTAssertNil(legacy.folderPath)
+        XCTAssertNil(legacy.showing)
+        XCTAssertEqual(legacy.entries.count, 1)
+    }
+
     func testSelectionKeepsAnEntryItDoesNotUnderstand() throws {
         let selection = try XCTUnwrap(envelope(Contract.Selection.self, key: "selection", #"""
         {"schema":1,"selection":{"active":true,"entries":[{"kind":"system","name":"Sonoma"},{"kind":null}]}}
