@@ -23,12 +23,16 @@ final class WallpaperWindowController: NSObject, NSWindowDelegate {
         let controller = NSHostingController(
             rootView: WallpaperView(library: library) { [weak self] in self?.window?.close() })
         let window = NSWindow(contentViewController: controller)
-        window.title = "Wallpapers"
-        window.styleMask = [.titled, .closable, .resizable, .miniaturizable]
+        // The band's own "Wallspan" title and the real traffic lights sit in the dark band;
+        // the title stays set for the Window menu and VoiceOver.
+        window.title = "Wallspan"
+        window.titleVisibility = .hidden
+        window.titlebarAppearsTransparent = true
+        window.styleMask = [.titled, .closable, .resizable, .miniaturizable, .fullSizeContentView]
         window.isReleasedWhenClosed = false
         window.delegate = self
-        window.setContentSize(NSSize(width: 760, height: 660))
-        window.contentMinSize = NSSize(width: 640, height: 560)
+        window.setContentSize(NSSize(width: 980, height: 812))
+        window.contentMinSize = NSSize(width: 760, height: 640)
         window.center()
         self.window = window
 
@@ -43,7 +47,7 @@ final class WallpaperWindowController: NSObject, NSWindowDelegate {
             skipNextKey = false
             return
         }
-        guard let library, !library.apply.isBusy else { return }
+        guard let library, !library.busy else { return }
         library.reload()
     }
 

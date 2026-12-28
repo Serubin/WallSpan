@@ -4,36 +4,45 @@
 import AppKit
 import SwiftUI
 
-/// The grid of previews, what Apply will do, and the Apply button. Renders what
+/// The Wallspan window: the displays and controls on top, the rotation below them, and one
+/// scrolling page of wallpapers with a category list beside it. It renders what
 /// `WallpaperLibrary` and `WallpaperChoice` decide; it holds no rules of its own.
 struct WallpaperView: View {
     @ObservedObject var library: WallpaperLibrary
     var onClose: () -> Void
 
     @FocusState private var focus: String?
+    @State private var activeSection: WallpaperChoice.Section? = .folder
+    @State private var sectionTops: [WallpaperChoice.Section: CGFloat] = [:]
+    @State private var contentBottom: CGFloat = .infinity
+    @State private var contentTop: CGFloat = -.infinity
+    @State private var holdUntil = Date.distantPast
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private static let tileWidth: CGFloat = 176
     private static let spacing: CGFloat = 14
     private static let inset: CGFloat = 16
+    private static let sideWidth: CGFloat = 176
+    private static let order: [WallpaperChoice.Section] = [.folder, .dynamic, .still]
 
     var body: some View {
-        let summary = library.summary
         VStack(spacing: 0) {
+            TopBand(library: library)
+            offBanner
             banners
-            modePicker
+            noticeLine
+            RotationStrip(library: library)
             Divider()
-            GeometryReader { size in
-                ScrollViewReader { scroll in
-                    ScrollView {
-                        content(columns: Self.columns(for: size.size.width), scroll: scroll)
-                            .padding(Self.inset)
-                    }
-                }
+            HStack(spacing: 0) {
+                sideList
+                Divider()
+                page
             }
-            Divider()
-            footer(summary)
         }
-        .frame(minWidth: 640, minHeight: 560)
+        .frame(minWidth: 760, minHeight: 640)
+        // The band runs up under the title bar, which has no chrome of its own.
+        .ignoresSafeArea(.container, edges: .top)
+        .onExitCommand(perform: onClose)
         .alert(
             "Download \(library.consent?.name ?? "")?",
             isPresented: Binding(
@@ -83,46 +92,186 @@ struct WallpaperView: View {
             .noticeStyle()
         }
         if let problem = library.selectionProblem {
-            Text("\(problem) Applying replaces it.").noticeStyle()
+            Text("\(problem) Choosing a wallpaper replaces it.").noticeStyle()
         }
         if library.systemList == nil, let failure = library.systemFailure {
             Text("Could not read the built-in wallpapers: \(failure)").noticeStyle()
         }
     }
 
-    private var modePicker: some View {
-        HStack {
-            Picker("Use", selection: Binding(
-                get: { library.mode }, set: { library.setMode($0) })
-            ) {
-                Text("Ticked wallpapers").tag(WallpaperChoice.Mode.ticked)
-                Text("Whole folder").tag(WallpaperChoice.Mode.folder)
+    @ViewBuilder private var offBanner: some View {
+        if library.canShow, !library.cycling.wallspanOn {
+            let block = library.wallspanBlock
+            HStack(spacing: 12) {
+                Text(WallpaperChoice.offBanner).fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 8)
+                Button("Turn On") { library.setWallspan(true) }
+                    .disabled(block != nil || library.busy)
+                    .help(block ?? "Keeps the wallpaper on every desktop and display.")
             }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            .frame(maxWidth: 320)
-            .accessibilityLabel("Use")
-            Spacer()
+            .noticeStyle()
         }
-        .padding(.horizontal, Self.inset)
-        .padding(.vertical, 10)
     }
 
-    // MARK: - the grid
+    @ViewBuilder private var noticeLine: some View {
+        switch library.notice {
+        case nil:
+            EmptyView()
+        case .info(let text)?:
+            HStack(spacing: 6) {
+                ProgressView().controlSize(.small)
+                Text(text)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, Self.inset).padding(.vertical, 6)
+        case .failure(let text)?:
+            Label(text, systemImage: "exclamationmark.triangle")
+                .foregroundStyle(.red)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, Self.inset).padding(.vertical, 6)
+                .accessibilityAddTraits(.updatesFrequently)
+        }
+    }
+
+    // MARK: - the side list
+
+    private func count(_ section: WallpaperChoice.Section) -> Int {
+        library.tiles.filter { $0.section == section }.count
+    }
+
+    private func title(_ section: WallpaperChoice.Section) -> String {
+        switch section {
+        case .folder: return "Your Folder"
+        case .dynamic: return "Dynamic"
+        case .still: return "Still"
+        }
+    }
+
+    private var sideList: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            ForEach(Self.order, id: \.self) { section in
+                Button { jump(section) } label: {
+                    HStack {
+                        Text(title(section))
+                        Spacer()
+                        Text("\(count(section))").foregroundStyle(.secondary)
+                    }
+                    .padding(.horizontal, 10).padding(.vertical, 6)
+                    .contentShape(Rectangle())
+                    .background(
+                        RoundedRectangle(cornerRadius: 6)
+                            .fill(activeSection == section ? Color.accentColor.opacity(0.22) : .clear))
+                }
+                .buttonStyle(.plain)
+                .disabled(!presentSections.contains(section))
+                .accessibilityLabel("\(title(section)), \(count(section))")
+                .accessibilityAddTraits(activeSection == section ? .isSelected : [])
+            }
+            Spacer()
+        }
+        .padding(10)
+        .frame(width: Self.sideWidth)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Wallpaper categories")
+    }
+
+    private var presentSections: [WallpaperChoice.Section] {
+        Self.order.filter { section in
+            section == .folder ? showsFolderSection : count(section) > 0
+        }
+    }
+
+    private var showsFolderSection: Bool {
+        switch library.folder {
+        case .unknown, .unsupported: return false
+        default: return true
+        }
+    }
+
+    private func jump(_ section: WallpaperChoice.Section) {
+        guard presentSections.contains(section), let proxy = scrollProxy else { return }
+        holdUntil = Date().addingTimeInterval(0.7)
+        activeSection = section
+        if reduceMotion {
+            proxy.scrollTo(section, anchor: .top)
+        } else {
+            withAnimation(.easeInOut(duration: 0.3)) { proxy.scrollTo(section, anchor: .top) }
+        }
+    }
+
+    @State private var scrollProxy: ScrollViewProxy?
+
+    private func updateActive(viewport: CGFloat) {
+        guard Date() >= holdUntil else { return }
+        let tops = presentSections.compactMap { section in sectionTops[section].map { (section, $0) } }
+        // Scrolled, and the bottom is in view: a page that fits has nothing to scroll to.
+        // The top marker is not made while it is far off screen, which also reads as scrolled.
+        let atEnd = contentTop < -1 && contentBottom <= viewport + 4
+        if let active = WallpaperChoice.activeSection(tops: tops, atEnd: atEnd),
+           active != activeSection {
+            activeSection = active
+        }
+    }
+
+    // MARK: - the page
+
+    private var page: some View {
+        GeometryReader { size in
+            ScrollViewReader { scroll in
+                ScrollView {
+                    content(columns: Self.columns(for: size.size.width), scroll: scroll)
+                        .onAppear { scrollProxy = scroll }
+                }
+                .coordinateSpace(name: "page")
+                .onPreferenceChange(SectionTops.self) { tops in
+                    sectionTops = tops
+                    updateActive(viewport: size.size.height)
+                }
+                .onPreferenceChange(ContentBottom.self) { bottom in
+                    contentBottom = bottom
+                    updateActive(viewport: size.size.height)
+                }
+                .onPreferenceChange(ContentTop.self) { top in
+                    contentTop = top
+                    updateActive(viewport: size.size.height)
+                }
+            }
+        }
+    }
 
     private func content(columns: Int, scroll: ScrollViewProxy) -> some View {
         let dynamic = library.tiles.filter { $0.section == .dynamic }
         let still = library.tiles.filter { $0.section == .still }
         let folder = library.folderTiles
-        let order = [dynamic, still, folder].map { $0.map(\.id) }
-        return VStack(alignment: .leading, spacing: 20) {
+        let order = [folder, dynamic, still].map { $0.map(\.id) }
+        return LazyVStack(alignment: .leading, spacing: 0, pinnedViews: [.sectionHeaders]) {
+            Color.clear.frame(height: 0)
+                .background(GeometryReader { proxy in
+                    Color.clear.preference(
+                        key: ContentTop.self, value: proxy.frame(in: .named("page")).minY)
+                })
             if !library.didLoad, library.resolution != nil {
-                Text("Loading…").foregroundStyle(.secondary)
+                Text("Loading…").foregroundStyle(.secondary).padding(Self.inset)
             }
-            section("Dynamic", dynamic, columns: columns, order: order, scroll: scroll)
-            section("Still", still, columns: columns, order: order, scroll: scroll)
             folderSection(folder, columns: columns, order: order, scroll: scroll)
-            if !library.extras.isEmpty { extrasSection }
+            section(.dynamic, "Dynamic", dynamic, columns: columns, order: order, scroll: scroll)
+            section(.still, "Still", still, columns: columns, order: order, scroll: scroll)
+            if library.tiles.contains(where: { $0.availability == .notDownloaded && !$0.hasOffer }) {
+                Button("Open Wallpaper Settings…") {
+                    if let url = URL(string:
+                        "x-apple.systempreferences:com.apple.Wallpaper-Settings.extension") {
+                        NSWorkspace.shared.open(url)
+                    }
+                }
+                .buttonStyle(.link)
+                .padding(.horizontal, Self.inset)
+            }
+            Color.clear.frame(height: 1)
+                .background(GeometryReader { proxy in
+                    Color.clear.preference(
+                        key: ContentBottom.self, value: proxy.frame(in: .named("page")).maxY)
+                })
         }
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Wallpapers")
@@ -130,13 +279,20 @@ struct WallpaperView: View {
 
     @ViewBuilder
     private func section(
-        _ title: String, _ tiles: [WallpaperChoice.Tile], columns: Int, order: [[String]],
-        scroll: ScrollViewProxy
+        _ id: WallpaperChoice.Section, _ title: String, _ tiles: [WallpaperChoice.Tile],
+        columns: Int, order: [[String]], scroll: ScrollViewProxy
     ) -> some View {
         if !tiles.isEmpty {
-            VStack(alignment: .leading, spacing: 8) {
-                Text(title).font(.headline).accessibilityAddTraits(.isHeader)
+            Section {
                 grid(tiles, columns: columns, order: order, scroll: scroll)
+                    .padding(.horizontal, Self.inset).padding(.bottom, 20)
+            } header: {
+                pinnedHeader {
+                    Text(title).font(.headline).accessibilityAddTraits(.isHeader)
+                    Spacer()
+                }
+                .id(id)
+                .trackTop(of: id)
             }
         }
     }
@@ -145,27 +301,65 @@ struct WallpaperView: View {
     private func folderSection(
         _ tiles: [WallpaperChoice.Tile], columns: Int, order: [[String]], scroll: ScrollViewProxy
     ) -> some View {
-        switch library.folder {
-        case .unknown, .unsupported:
-            EmptyView()
-        case .noFolder:
-            folderNote("Your folder", "No folder chosen yet. Use Choose Folder… in the Wallspan menu.")
-        case .failed(let why):
-            folderNote("Your folder", "Could not read the folder: \(why)")
-        case .loaded(let folder):
-            let name = URL(fileURLWithPath: folder.directory).lastPathComponent
-            if tiles.isEmpty {
-                folderNote("Your folder: \(name)", "No images found in \(name).")
-            } else {
-                section("Your folder: \(name)", tiles, columns: columns, order: order, scroll: scroll)
+        if showsFolderSection {
+            Section {
+                folderBody(tiles, columns: columns, order: order, scroll: scroll)
+                    .padding(.horizontal, Self.inset).padding(.bottom, 20)
+            } header: {
+                pinnedHeader { folderHeader }
+                    .id(WallpaperChoice.Section.folder)
+                    .trackTop(of: .folder)
             }
         }
     }
 
-    private func folderNote(_ title: String, _ text: String) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text(title).font(.headline).accessibilityAddTraits(.isHeader)
-            Text(text).foregroundStyle(.secondary)
+    /// A section's title row, held at the top of the page while its tiles scroll under it.
+    private func pinnedHeader<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
+        HStack(spacing: 12) { content() }
+            .padding(.horizontal, Self.inset).padding(.vertical, 12)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color(nsColor: .windowBackgroundColor))
+    }
+
+    @ViewBuilder
+    private func folderBody(
+        _ tiles: [WallpaperChoice.Tile], columns: Int, order: [[String]], scroll: ScrollViewProxy
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            switch library.folder {
+            case .noFolder:
+                Text("No folder chosen yet. Choose Folder… sets where your wallpapers come from.")
+                    .foregroundStyle(.secondary)
+            case .failed(let why):
+                Text("Could not read the folder: \(why)").foregroundStyle(.secondary)
+            case .loaded(let folder):
+                if tiles.isEmpty {
+                    Text("No images found in \(URL(fileURLWithPath: folder.directory).lastPathComponent).")
+                        .foregroundStyle(.secondary)
+                } else {
+                    grid(tiles, columns: columns, order: order, scroll: scroll)
+                }
+            case .unknown, .unsupported:
+                EmptyView()
+            }
+        }
+    }
+
+    private var folderHeader: some View {
+        let whole = library.wholeFolder
+        let name = library.folderPath.map { URL(fileURLWithPath: $0).lastPathComponent }
+        return Group {
+            Text(name.map { "Your folder: \($0)" } ?? "Your folder")
+                .font(.headline).accessibilityAddTraits(.isHeader)
+            Spacer()
+            Toggle("Rotate the whole folder", isOn: Binding(
+                get: { whole.checked }, set: { library.setWholeFolder($0) }))
+                .disabled(!whole.enabled || library.busy)
+                .help(whole.toolTip ?? "")
+            Button(name == nil ? "Choose Folder…" : "Change Folder…") {
+                if let url = FolderPanel.choose() { library.setFolder(url.path) }
+            }
+            .disabled(!library.canShow || library.busy)
         }
     }
 
@@ -191,76 +385,27 @@ struct WallpaperView: View {
             }
         }
     }
+}
 
-    private var extrasSection: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text("Also in your list").font(.headline).accessibilityAddTraits(.isHeader)
-            ForEach(library.extras) { extra in
-                switch extra.status {
-                case .keep:
-                    Toggle(extra.label, isOn: Binding(
-                        get: { library.isTicked(extra.id) }, set: { _ in library.toggle(extra.id) }))
-                case .missing:
-                    Label("\(extra.label) is missing and is removed when you apply.",
-                          systemImage: "exclamationmark.triangle")
-                        .foregroundStyle(.secondary)
-                case .unknown:
-                    Label("\(extra.label) cannot be kept and is removed when you apply.",
-                          systemImage: "exclamationmark.triangle")
-                        .foregroundStyle(.secondary)
-                }
-            }
-        }
+// MARK: - tracking the section in view
+
+private struct SectionTops: PreferenceKey {
+    static var defaultValue: [WallpaperChoice.Section: CGFloat] = [:]
+    static func reduce(
+        value: inout [WallpaperChoice.Section: CGFloat], nextValue: () -> [WallpaperChoice.Section: CGFloat]
+    ) {
+        value.merge(nextValue()) { $1 }
     }
+}
 
-    // MARK: - the footer
+private struct ContentTop: PreferenceKey {
+    static var defaultValue: CGFloat = -.infinity
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = nextValue() }
+}
 
-    private func footer(_ summary: WallpaperChoice.Summary) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text(summary.headline).font(.headline)
-                .fixedSize(horizontal: false, vertical: true)
-            ForEach(summary.details, id: \.self) { line in
-                Text(line).font(.callout).foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            if summary.showsSettingsLink {
-                Button("Open Wallpaper Settings…") {
-                    if let url = URL(string:
-                        "x-apple.systempreferences:com.apple.Wallpaper-Settings.extension") {
-                        NSWorkspace.shared.open(url)
-                    }
-                }
-                .buttonStyle(.link)
-            }
-            HStack {
-                applyStatus
-                Spacer()
-                Button("Close", action: onClose).keyboardShortcut(.cancelAction)
-                Button(summary.applyTitle) { library.applyChoice() }
-                    .keyboardShortcut(.defaultAction)
-                    .disabled(!summary.canApply || library.apply.isBusy)
-            }
-            .padding(.top, 4)
-        }
-        .padding(Self.inset)
-    }
-
-    @ViewBuilder private var applyStatus: some View {
-        switch library.apply {
-        case .idle:
-            EmptyView()
-        case .applying, .waiting:
-            HStack(spacing: 6) {
-                ProgressView().controlSize(.small)
-                Text("Applying…")
-            }
-        case .done(let text):
-            Label(text, systemImage: "checkmark.circle").foregroundStyle(.green)
-        case .failed(let text):
-            Label(text, systemImage: "exclamationmark.triangle").foregroundStyle(.red)
-                .fixedSize(horizontal: false, vertical: true)
-        }
-    }
+private struct ContentBottom: PreferenceKey {
+    static var defaultValue: CGFloat = .infinity
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = nextValue() }
 }
 
 private extension View {
@@ -268,6 +413,14 @@ private extension View {
         frame(maxWidth: .infinity, alignment: .leading)
             .padding(10)
             .background(Color.yellow.opacity(0.18))
+    }
+
+    /// Reports where this section's top sits in the page's own coordinate space.
+    func trackTop(of section: WallpaperChoice.Section) -> some View {
+        background(GeometryReader { proxy in
+            Color.clear.preference(
+                key: SectionTops.self, value: [section: proxy.frame(in: .named("page")).minY])
+        })
     }
 }
 
@@ -280,38 +433,81 @@ struct TileView: View {
     var focus: FocusState<String?>.Binding
     var move: (WallpaperChoice.Direction) -> Void
 
-    private var isTicked: Bool { library.isTicked(tile.id) }
+    private var actions: WallpaperChoice.TileActions {
+        var actions = WallpaperChoice.tileActions(tile, downloadBusy: library.download != nil)
+        // An action is running its CLI steps; a click now would be dropped.
+        if library.busy {
+            actions.show = false
+            actions.tick = false
+        }
+        return actions
+    }
+    private var inRotation: Bool { library.isInRotation(tile.id) }
+    private var isCurrent: Bool { library.currentID == tile.id }
+    private var showsTick: Bool { actions.tick && library.cycling.rotateOn && library.canShow }
+    /// Set while taking this wallpaper out would empty the rotation.
+    private var tickBlock: String? { showsTick ? library.tickBlock(tile) : nil }
+    private var canToggleTick: Bool { showsTick && tickBlock == nil }
     private var skippedProblem: String? { library.skipped[tile.id] }
     private var needsSettings: Bool {
         tile.availability == .notDownloaded && !tile.hasOffer
     }
 
+    private var pictureSize: CGSize {
+        CGSize(width: width - 12, height: ((width - 12) * 0.625).rounded())
+    }
+
+    /// Every download state is drawn over the picture, so a tile is the same height whether
+    /// it is offered, downloading, failed or ready and no row grows.
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
+        ZStack(alignment: .topLeading) {
             face
-            controls
+            downloadControls
+                .frame(width: pictureSize.width, height: pictureSize.height, alignment: .bottom)
         }
         .frame(width: width)
         .padding(6)
-        .background(
-            RoundedRectangle(cornerRadius: 10)
-                .fill(isTicked ? Color.accentColor.opacity(0.14) : Color.clear))
     }
 
-    /// The preview, tick and name: one element for VoiceOver, toggled by Space or a click.
+    /// The preview and name: one element for VoiceOver, shown by a click, Space or Return.
     private var face: some View {
         VStack(alignment: .leading, spacing: 6) {
             ZStack(alignment: .topLeading) {
-                TilePreview(tile: tile, width: width - 12)
+                PreviewImage(
+                    sources: [tile.thumbnailPath, tile.filePath].compactMap { $0 },
+                    box: pictureSize,
+                    placeholder: true, name: tile.name, dynamic: tile.isDynamic)
+                    .frame(width: pictureSize.width, height: pictureSize.height)
+                    .clipShape(RoundedRectangle(cornerRadius: 6))
                     .opacity(tile.availability == .notDownloaded ? 0.6 : 1)
-                Image(systemName: isTicked ? "checkmark.circle.fill" : "circle")
-                    .font(.title2)
-                    .symbolRenderingMode(.palette)
-                    .foregroundStyle(isTicked ? Color.white : Color.white,
-                                     isTicked ? Color.accentColor : Color.black.opacity(0.35))
-                    .opacity(tile.canTick || isTicked ? 1 : 0.4)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 6)
+                            .stroke(Color.accentColor, lineWidth: isCurrent ? 3 : 0))
+                if showsTick {
+                    Button { library.tick(tile) } label: {
+                        Image(systemName: inRotation ? "checkmark.circle.fill" : "circle")
+                            .font(.title2)
+                            .symbolRenderingMode(.palette)
+                            .foregroundStyle(Color.white,
+                                             inRotation ? Color.accentColor : Color.black.opacity(0.35))
+                    }
+                    .buttonStyle(.plain)
                     .padding(6)
+                    .disabled(tickBlock != nil)
+                    .help(tickBlock ?? (inRotation ? "Leave out of the rotation" : "Include in the rotation"))
                     .accessibilityHidden(true)
+                }
+            }
+            .overlay(alignment: .bottomLeading) {
+                if isCurrent {
+                    Text("Up now")
+                        .font(.caption2.weight(.semibold))
+                        .padding(.horizontal, 6).padding(.vertical, 2)
+                        .background(Capsule().fill(Color.accentColor))
+                        .foregroundStyle(.white)
+                        .padding(6)
+                        .accessibilityHidden(true)
+                }
             }
             .overlay(alignment: .topTrailing) {
                 if let why = warning {
@@ -329,33 +525,59 @@ struct TileView: View {
             }
         }
         .contentShape(Rectangle())
-        .onTapGesture { library.toggle(tile.id) }
+        .onTapGesture { show() }
         .focusable()
         .focused(focus, equals: tile.id)
-        .onKeyPress(.space) {
-            library.toggle(tile.id)
+        .onKeyPress(.space) { show(); return .handled }
+        .onKeyPress(.return) { show(); return .handled }
+        .onKeyPress("t") {
+            guard canToggleTick else { return .ignored }
+            library.tick(tile)
             return .handled
         }
         .onMoveCommand(perform: { move(Self.direction($0)) })
+        .contextMenu { menu }
         .help(tile.toolTip ?? "")
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(accessibilityLabel)
-        .accessibilityValue(isTicked ? "Ticked" : "Not ticked")
-        .accessibilityHint(warning ?? "")
-        .accessibilityAddTraits(.isToggle)
-        .accessibilityAction(.default) { library.toggle(tile.id) }
-        .accessibilityAction(named: "Download") {
-            if case .offered = tile.download { library.requestDownload(tile.name) }
-            if case .failed = tile.download { library.requestDownload(tile.name) }
+        .accessibilityValue(showsTick ? (inRotation ? "In rotation" : "Not in rotation") : "")
+        .accessibilityHint(warning ?? failureHint ?? "")
+        .accessibilityAddTraits(.isButton)
+        .accessibilityActions {
+            if actions.show { Button("Show Now") { show() } }
+            if canToggleTick {
+                Button(inRotation ? "Leave Out of Rotation" : "Include in Rotation") {
+                    library.tick(tile)
+                }
+            }
+            if actions.download { Button("Download") { library.requestDownload(tile.name) } }
+            if actions.cancel { Button("Cancel download") { library.cancelDownload() } }
         }
-        .accessibilityAction(named: "Cancel download") {
-            if tile.download == .inProgress { library.cancelDownload() }
+    }
+
+    private func show() {
+        guard actions.show else { return }
+        library.click(tile)
+    }
+
+    @ViewBuilder private var menu: some View {
+        if actions.show { Button("Show Now") { show() } }
+        if canToggleTick {
+            Button(inRotation ? "Leave Out of Rotation" : "Include in Rotation") {
+                library.tick(tile)
+            }
         }
+        if actions.download { Button("Download…") { library.requestDownload(tile.name) } }
+    }
+
+    private var failureHint: String? {
+        if case .failed(let message) = tile.download { return "Download failed: \(message)" }
+        return nil
     }
 
     private var warning: String? {
         if let problem = skippedProblem { return "The cycler skipped this one: \(problem)" }
-        if isTicked, needsSettings {
+        if inRotation, needsSettings {
             return "Not downloaded, and Wallspan can't download it. Untick it, or pick it once "
                 + "in System Settings."
         }
@@ -363,11 +585,12 @@ struct TileView: View {
     }
 
     private var accessibilityLabel: String {
-        var parts = [tile.name]
+        var parts = [actions.show ? "Show \(tile.name) now" : tile.name]
         if let follows = tile.follows { parts.append(follows.badge) } else if tile.isDynamic {
             parts.append("Dynamic")
         }
         if tile.availability == .notDownloaded { parts.append("not downloaded") }
+        if isCurrent { parts.append("up now") }
         return parts.joined(separator: ", ")
     }
 
@@ -386,56 +609,96 @@ struct TileView: View {
 
     // MARK: - download control
 
-    @ViewBuilder private var controls: some View {
-        switch tile.download {
-        case .none:
-            if tile.availability == .notDownloaded {
-                Text("Not downloaded").font(.caption).foregroundStyle(.secondary)
+    private var overlay: WallpaperChoice.TileOverlay? {
+        let active = library.download
+        return WallpaperChoice.overlay(
+            for: tile, offerBytes: library.offers[tile.name]?.size,
+            fraction: active?.fraction ?? 0, verifying: active?.verifying == true)
+    }
+
+    /// White on a dark gradient, so it reads on a light picture too.
+    @ViewBuilder private var downloadControls: some View {
+        if let overlay {
+            ZStack(alignment: .bottom) {
+                LinearGradient(
+                    colors: [.clear, Color.black.opacity(0.78)], startPoint: .top, endPoint: .bottom)
+                    .frame(height: 56)
+                    .allowsHitTesting(false)
+                if case .progress(let text, let fraction) = overlay {
+                    progress(text, fraction)
+                } else {
+                VStack(alignment: .leading, spacing: 5) {
+                    switch overlay {
+                    case .notDownloaded:
+                        Text("Not downloaded").font(.caption).foregroundStyle(.white)
+                    case .offer(let label):
+                        downloadButton(label)
+                    case .failed(let message, let retry):
+                        Text("Failed: \(message)").font(.caption).foregroundStyle(Color(white: 1))
+                            .lineLimit(1).truncationMode(.tail).help(message)
+                        downloadButton(retry)
+                    case .progress:
+                        EmptyView()
+                    }
+                }
+                .padding(.horizontal, 8)
+                .padding(.bottom, 8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                }
             }
-        case .offered(let bytes):
-            downloadButton(bytes: bytes)
-        case .failed(let message):
-            VStack(alignment: .leading, spacing: 4) {
-                Text(message).font(.caption).foregroundStyle(.red).lineLimit(3)
-                downloadButton(bytes: library.offers[tile.name]?.size)
-            }
-        case .inProgress:
-            progress
+            .clipShape(RoundedRectangle(cornerRadius: 6))
         }
     }
 
-    private func downloadButton(bytes: Int?) -> some View {
+    private func downloadButton(_ label: String) -> some View {
         Button {
             library.requestDownload(tile.name)
         } label: {
-            Label(bytes.map { "Download · \(WallpaperChoice.megabytes($0)) MB" } ?? "Download",
-                  systemImage: "arrow.down.circle")
+            Label(label, systemImage: "arrow.down.circle")
+                .font(.caption.weight(.medium))
+                .padding(.horizontal, 8).padding(.vertical, 3)
+                .background(Capsule().fill(Color.white.opacity(0.25)))
+                .foregroundStyle(.white)
         }
-        .controlSize(.small)
+        .buttonStyle(.plain)
         .disabled(library.download != nil)
+        .opacity(library.download != nil ? 0.6 : 1)
         .help(library.download != nil ? WallpaperChoice.otherDownloadHint : "")
+        .accessibilityHidden(!actions.download)
     }
 
-    private var progress: some View {
-        let active = library.download
-        let verifying = active?.verifying == true
-        let percent = WallpaperChoice.percent(active?.fraction ?? 0)
-        return HStack(spacing: 8) {
-            VStack(alignment: .leading, spacing: 2) {
-                if verifying {
-                    ProgressView().progressViewStyle(.linear)
-                } else {
-                    ProgressView(value: active?.fraction ?? 0)
+    /// The bar runs along the picture's bottom edge in white; the text and Cancel sit above it.
+    private func progress(_ text: String, _ fraction: Double?) -> some View {
+        let verifying = fraction == nil
+        let percent = WallpaperChoice.percent(fraction ?? 0)
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Text(text).font(.caption).foregroundStyle(.white)
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel("Download of \(tile.name)")
+                    .accessibilityValue(verifying ? "Verifying" : "Downloading, \(percent) percent")
+                Spacer(minLength: 0)
+                Button { library.cancelDownload() } label: {
+                    Text("Cancel").font(.caption.weight(.medium))
+                        .padding(.horizontal, 8).padding(.vertical, 3)
+                        .background(Capsule().fill(Color.white.opacity(0.25)))
+                        .foregroundStyle(.white)
                 }
-                Text(verifying ? "Verifying…" : "Downloading \(percent)%")
-                    .font(.caption).foregroundStyle(.secondary)
+                .buttonStyle(.plain)
+                .accessibilityLabel("Cancel download of \(tile.name)")
             }
-            .accessibilityElement(children: .ignore)
-            .accessibilityLabel("Download of \(tile.name)")
-            .accessibilityValue(verifying ? "Verifying" : "Downloading, \(percent) percent")
-            Button("Cancel") { library.cancelDownload() }
-                .controlSize(.small)
+            .padding(.horizontal, 8)
+            GeometryReader { bar in
+                ZStack(alignment: .leading) {
+                    Capsule().fill(Color.white.opacity(0.3))
+                    Capsule().fill(Color.white)
+                        .frame(width: bar.size.width * (fraction ?? 1))
+                }
+            }
+            .frame(height: 4)
+            .accessibilityHidden(true)
         }
+        .frame(maxWidth: .infinity)
     }
 
     private static func direction(_ d: MoveCommandDirection) -> WallpaperChoice.Direction {
@@ -448,47 +711,51 @@ struct TileView: View {
     }
 }
 
-/// Decodes its own preview, at preview size and off the main thread, and gives the work up
-/// when the tile scrolls away.
-struct TilePreview: View {
-    let tile: WallpaperChoice.Tile
-    let width: CGFloat
+/// Decodes its own preview, sized to cover `box`, off the main thread, and gives the work up
+/// when it scrolls away.
+struct PreviewImage: View {
+    let sources: [String]
+    /// The area the picture fills, in points.
+    let box: CGSize
+    var placeholder = true
+    var name = ""
+    var dynamic = false
 
     @Environment(\.displayScale) private var scale
     @State private var image: NSImage?
-
-    private var height: CGFloat { (width * 0.625).rounded() }
-    private var sources: [String] { [tile.thumbnailPath, tile.filePath].compactMap { $0 } }
 
     var body: some View {
         ZStack {
             Rectangle().fill(Color.secondary.opacity(0.15))
             if let image {
                 Image(nsImage: image).resizable().scaledToFill()
-            } else {
+            } else if placeholder {
                 VStack(spacing: 4) {
-                    Image(systemName: tile.isDynamic ? "photo.on.rectangle" : "photo")
-                        .font(.title2)
-                    Text(tile.name).font(.caption2).lineLimit(1)
+                    Image(systemName: dynamic ? "photo.on.rectangle" : "photo").font(.title2)
+                    if !name.isEmpty { Text(name).font(.caption2).lineLimit(1) }
                 }
                 .foregroundStyle(.secondary)
                 .padding(6)
             }
         }
-        .frame(width: width, height: height)
-        .clipShape(RoundedRectangle(cornerRadius: 6))
+        .clipped()
         .accessibilityHidden(true)
-        .task(id: sources) {
-            image = nil
-            let pixels = ThumbnailLoader.maxPixel(points: width, scale: scale)
+        .task(id: TaskKey(sources: sources, box: box)) {
+            let pixels = ThumbnailLoader.pixels(points: box, scale: scale)
             for source in sources {
                 if Task.isCancelled { return }
                 if let loaded = await ThumbnailLoader.shared.image(
-                    at: URL(fileURLWithPath: source), maxPixel: pixels) {
+                    at: URL(fileURLWithPath: source), covering: pixels) {
                     image = loaded
                     return
                 }
             }
+            image = nil
         }
+    }
+
+    private struct TaskKey: Equatable {
+        var sources: [String]
+        var box: CGSize
     }
 }

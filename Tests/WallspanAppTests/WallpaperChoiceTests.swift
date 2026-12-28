@@ -7,6 +7,11 @@ import XCTest
 final class WallpaperChoiceTests: XCTestCase {
     private typealias C = WallpaperChoice
 
+    private static func wallpaperStatic(_ name: String) -> Contract.SystemWallpaper {
+        Contract.SystemWallpaper(
+            name: name, kind: "static", local: true, path: "/System/\(name).heic", source: "bundled")
+    }
+
     private func wallpaper(
         _ name: String, _ kind: String = "dynamic", local: Bool = true, path: String? = nil,
         follows: String? = nil, thumbnail: String? = nil
@@ -251,331 +256,576 @@ final class WallpaperChoiceTests: XCTestCase {
         XCTAssertEqual(result.extras.map(\.status), [.missing])
     }
 
-    // MARK: - the summary
+    // MARK: - the rotation and the changes it takes
 
-    private func inputs(
-        _ list: [Contract.SystemWallpaper] = [], ticked: [String] = [],
-        mode: C.Mode = .ticked, offers: [String: SystemDownload.Offer] = [:],
-        downloading: String? = nil, extras: [C.Extra] = [], folder: String? = "Pictures",
-        count: Int? = 12, interval: Double = 900, shuffle: Bool = false,
-        cycling: C.Cycling? = nil
-    ) -> C.Inputs {
-        C.Inputs(
-            mode: mode, tiles: tiles(list, offers: offers, downloading: downloading),
-            extras: extras, ticked: Set(ticked), folderName: folder, folderImageCount: count,
-            intervalSeconds: interval, shuffle: shuffle, downloading: downloading, canSelect: true,
-            cycling: cycling ?? runningOnThisCopy)
+    private let folderA = "/P/a.png"
+    private let folderB = "/P/b.png"
+
+    private func selection(
+        _ entries: [Contract.Selection.Entry], active: Bool = true, includeFolder: Bool = false
+    ) -> Contract.Selection {
+        Contract.Selection(
+            active: active, entries: entries, includeFolder: includeFolder, folderPath: "/P")
     }
 
-    private var runningOnThisCopy: C.Cycling {
+    private var onThisCopy: C.Cycling {
         C.Cycling(running: true, agentLoaded: true, agentProgram: "/a/wallspan",
                   agentProgramExists: true, agentOnResolvedBinary: true, resolvedBinary: "/a/wallspan")
     }
 
-    func testNothingTickedDisablesApplyAndSaysWhatToDo() {
-        let summary = C.summarize(inputs([wallpaper("Sonoma")]))
-        XCTAssertFalse(summary.canApply)
-        XCTAssertNil(summary.plan)
-        XCTAssertEqual(summary.headline, "Tick one wallpaper to keep it up, or several to rotate them.")
+    private var off: C.Cycling { C.Cycling(resolvedBinary: "/a/wallspan") }
+
+    private func situation(
+        _ list: [Contract.SystemWallpaper] = [WallpaperChoiceTests.wallpaperStatic("Sonoma"),
+                                              WallpaperChoiceTests.wallpaperStatic("Big Sur"),
+                                              WallpaperChoiceTests.wallpaperStatic("Dune")],
+        selection: Contract.Selection? = nil, folder: [String]? = nil,
+        cycling: C.Cycling? = nil, folderSet: Bool? = nil, canShow: Bool = true
+    ) -> C.Situation {
+        let images = folder ?? []
+        return C.Situation(
+            canShow: canShow, selection: selection, folderSet: folderSet ?? (folder != nil),
+            folderImages: images,
+            tiles: tiles(list) + C.folderTiles(from: images.map { .init(path: $0) }),
+            cycling: cycling ?? onThisCopy)
     }
 
-    func testOneTickedKeepsItOnEveryDesktop() {
-        let summary = C.summarize(inputs([wallpaper("Sonoma")], ticked: ["system:Sonoma"]))
-        XCTAssertEqual(summary.headline, "Keeps Sonoma on every desktop and display.")
-        XCTAssertTrue(summary.canApply)
-        XCTAssertEqual(summary.plan?.selection, .list(["system:Sonoma"]))
-        XCTAssertEqual(summary.plan?.expectedSource, "selection")
+    private func tile(_ id: String, in s: C.Situation) -> C.Tile {
+        s.tiles.first { $0.id == id }!
     }
 
-    func testSeveralTickedRotateInOrderOrShuffled() {
-        let list = [wallpaper("A"), wallpaper("B"), wallpaper("C", "static")]
-        let ids = ["system:A", "system:B", "system:C"]
-        XCTAssertEqual(C.summarize(inputs(list, ticked: ids)).headline,
-                       "Rotates these 3 every 15 minutes, in order")
-        XCTAssertEqual(C.summarize(inputs(list, ticked: ids, interval: 3600, shuffle: true)).headline,
-                       "Rotates these 3 every hour, shuffled")
-        XCTAssertEqual(C.summarize(inputs(list, ticked: ids)).plan?.selection, .list(["system:A", "system:B", "system:C"]))
+    private func commands(_ decision: C.Decision) -> [[String]]? { decision.change?.commands }
+
+    private func stored(_ names: String...) -> [Contract.Selection.Entry] {
+        names.map { $0.hasPrefix("/") ? entry("file", $0) : entry("system", $0) }
     }
 
-    func testTheListFollowsTheGridThenKeptExtras() {
-        let list = [wallpaper("A")]
-        var i = inputs(list, ticked: ["system:A", "file:/x/y.png"])
-        i.extras = [.init(id: "file:/x/y.png", label: "y.png", status: .keep, argument: "/x/y.png")]
-        i.tiles += C.folderTiles(from: [.init(path: "/P/a.png")])
-        i.ticked.insert("file:/P/a.png")
-        XCTAssertEqual(C.summarize(i).plan?.selection, .list(["system:A", "/P/a.png", "/x/y.png"]))
+    func testRotationKeepsStoredOrderAndAppendsNewTicks() {
+        let s = situation(selection: selection(stored("Sonoma", "Big Sur", "/Elsewhere/x.png")))
+        XCTAssertEqual(C.rotation(s).map(\.id), ["system:Sonoma", "system:Big Sur", "file:/Elsewhere/x.png"])
+        XCTAssertEqual(C.storedArguments(s), ["system:Sonoma", "system:Big Sur", "/Elsewhere/x.png"])
+
+        // A new tick goes on the end of the stored list, not into the grid's order.
+        XCTAssertEqual(
+            commands(C.tick(tile("system:Dune", in: s), s)),
+            [["select", "set", "system:Sonoma", "system:Big Sur", "/Elsewhere/x.png", "system:Dune"]])
+
+        // With the folder in the rotation its images follow, in path order, listed once.
+        let mixed = situation(
+            selection: selection(stored("Sonoma", folderB), includeFolder: true),
+            folder: [folderB, folderA])
+        XCTAssertEqual(C.rotation(mixed).map(\.id), ["system:Sonoma", "file:\(folderB)", "file:\(folderA)"])
+        XCTAssertEqual(C.rotation(mixed).map(\.fromFolder), [false, false, true])
+
+        // Folder mode is the folder alone; the hidden stored entries are not in it.
+        let folderOnly = situation(
+            selection: selection(stored("Sonoma"), active: false), folder: [folderB, folderA])
+        XCTAssertEqual(C.rotation(folderOnly).map(\.id), ["file:\(folderA)", "file:\(folderB)"])
+        XCTAssertTrue(C.storedArguments(folderOnly).isEmpty)
+
+        // Unreadable selection.json: nothing in the rotation.
+        XCTAssertTrue(C.rotation(situation(selection: nil, folder: [folderA])).isEmpty)
     }
 
-    func testWholeFolderSaysHowManyImagesCycle() {
-        let summary = C.summarize(inputs(mode: .folder))
-        XCTAssertEqual(summary.headline, "Cycles all 12 images in Pictures every 15 minutes.")
-        XCTAssertEqual(summary.plan?.selection, .folder)
-        XCTAssertEqual(summary.plan?.expectedSource, "folder")
-        XCTAssertEqual(C.summarize(inputs(mode: .folder, count: 1)).headline,
-                       "Cycles all 1 image in Pictures every 15 minutes.")
+    func testWholeFolderNeedsAFolder() {
+        let none = situation(selection: selection([], active: false), folderSet: false)
+        XCTAssertEqual(C.wholeFolder(none),
+                       C.WholeFolder(checked: false, enabled: false, toolTip: C.chooseFolderFirst))
+        XCTAssertNil(commands(C.setWholeFolder(true, none)))
+
+        let folderMode = situation(selection: selection([], active: false), folder: [folderA])
+        XCTAssertEqual(C.wholeFolder(folderMode),
+                       C.WholeFolder(checked: true, enabled: false, toolTip: C.keepOneToStopFolderHint))
+
+        let listed = situation(selection: selection(stored("Sonoma")), folder: [folderA])
+        XCTAssertEqual(C.wholeFolder(listed), C.WholeFolder(checked: false, enabled: true))
+        XCTAssertEqual(commands(C.setWholeFolder(true, listed)),
+                       [["select", "set", "system:Sonoma", "--with-folder"]])
+
+        let both = situation(selection: selection(stored("Sonoma"), includeFolder: true), folder: [folderA])
+        XCTAssertEqual(C.wholeFolder(both), C.WholeFolder(checked: true, enabled: true))
+        XCTAssertEqual(commands(C.setWholeFolder(false, both)),
+                       [["select", "set", "system:Sonoma", "--without-folder"]])
+
+        // Nothing usable to fall back to: switching it off would leave an empty list.
+        let onlyMissing = situation(
+            selection: selection([entry("file", "/gone.png", problem: "no_such_file")], includeFolder: true),
+            folder: [folderA])
+        XCTAssertFalse(C.wholeFolder(onlyMissing).enabled)
+        XCTAssertNil(commands(C.setWholeFolder(false, onlyMissing)))
+
+        // A list in use with the folder on keeps reading as checked even if the folder is gone.
+        let gone = situation(selection: selection(stored("Sonoma"), includeFolder: true), folderSet: false)
+        XCTAssertTrue(C.wholeFolder(gone).checked)
+
+        // An unreadable selection: unchecked, and checking it replaces the file.
+        let unreadable = situation(selection: nil, folder: [folderA])
+        XCTAssertEqual(C.wholeFolder(unreadable), C.WholeFolder(checked: false, enabled: true))
+        XCTAssertEqual(commands(C.setWholeFolder(true, unreadable))?.first,
+                       ["select", "set", "--with-folder"])
     }
 
-    func testWholeFolderNeedsAFolderWithImages() {
-        XCTAssertFalse(C.summarize(inputs(mode: .folder, folder: nil)).canApply)
-        let empty = C.summarize(inputs(mode: .folder, count: 0))
-        XCTAssertFalse(empty.canApply)
-        XCTAssertEqual(empty.headline, "Pictures has no images to cycle.")
-        XCTAssertTrue(C.summarize(inputs(mode: .folder, count: nil)).canApply)
+    func testTileActionsOfferOnlyWhatWorks() {
+        func actions(_ tile: C.Tile, busy: Bool = false) -> C.TileActions {
+            C.tileActions(tile, downloadBusy: busy)
+        }
+        let list = [wallpaper("Ready"), wallpaper("Offered", local: false),
+                    wallpaper("Nothing", local: false), wallpaper("Busy", local: false),
+                    wallpaper("Failed", local: false)]
+        let shown = tiles(
+            list, offers: ["Offered": offer("Offered"), "Busy": offer("Busy"), "Failed": offer("Failed")],
+            failures: ["Failed": "disk full"], downloading: "Busy")
+        func by(_ name: String) -> C.Tile { shown.first { $0.name == name }! }
+
+        XCTAssertEqual(actions(by("Ready")),
+                       C.TileActions(show: true, tick: true, download: false, cancel: false))
+        XCTAssertEqual(actions(by("Offered")),
+                       C.TileActions(show: false, tick: false, download: true, cancel: false))
+        // Another download is running, so Download is not on offer anywhere.
+        XCTAssertFalse(actions(by("Offered"), busy: true).download)
+        XCTAssertFalse(actions(by("Failed"), busy: true).download)
+        XCTAssertTrue(actions(by("Failed")).download)
+        XCTAssertFalse(actions(by("Nothing")).download)
+        XCTAssertFalse(actions(by("Nothing")).cancel)
+        // Cancel only on the tile that is downloading.
+        XCTAssertTrue(actions(by("Busy"), busy: true).cancel)
+        XCTAssertFalse(actions(by("Offered"), busy: true).cancel)
+        XCTAssertFalse(actions(by("Ready"), busy: true).cancel)
+        XCTAssertFalse(actions(by("Busy"), busy: true).show)
+
+        let ambiguous = tiles([wallpaper("Dune", path: "/a/Dune.heic"), wallpaper("Dune", path: "/b/Dune.heic")])[0]
+        XCTAssertEqual(actions(ambiguous),
+                       C.TileActions(show: false, tick: false, download: false, cancel: false))
     }
 
-    // MARK: - not downloaded
+    func testFailureAfterSaveSaysWhatWasSaved() throws {
+        // Wallspan off, Rotate on, a list in use: write the list, show, then turn Wallspan on.
+        var cycling = off
+        cycling.paused = false
+        let s = situation(selection: selection(stored("Sonoma")), cycling: cycling)
+        let change = try XCTUnwrap(C.click(tile("system:Dune", in: s), s).change)
+        XCTAssertEqual(change.commands.map { Array($0.prefix(2)) },
+                       [["select", "set"], ["show", "system:Dune"], ["agent", "install"]])
 
-    private func notReady(
-        offered: Bool, downloading: Bool = false, readyToo: Bool = false
-    ) -> C.Summary {
-        var list = [wallpaper("The Lake", local: false)]
-        if readyToo { list.append(wallpaper("Sonoma")) }
-        let offers = offered ? ["The Lake": offer("The Lake")] : [:]
-        var ticked = ["system:The Lake"]
-        if readyToo { ticked.append("system:Sonoma") }
-        return C.summarize(inputs(
-            list, ticked: ticked, offers: offers, downloading: downloading ? "The Lake" : nil))
+        XCTAssertEqual(C.report(change, failedAt: 2, error: "launchctl said no"),
+                       "Added Dune to the rotation, but couldn't turn Wallspan on: launchctl said no")
+        XCTAssertEqual(C.report(change, failedAt: 1, error: "boom"),
+                       "Added Dune to the rotation, but couldn't show Dune now: boom")
+        // Nothing was written yet, so nothing is claimed.
+        XCTAssertEqual(C.report(change, failedAt: 0, error: "boom"),
+                       "Couldn't add Dune to the rotation: boom")
+
+        let plain = situation(selection: selection(stored("Sonoma"), active: false), folder: [folderA],
+                              cycling: off)
+        let shown = try XCTUnwrap(C.click(tile("file:\(folderA)", in: plain), plain).change)
+        XCTAssertEqual(C.report(shown, failedAt: 1, error: "boom"),
+                       "Showing a.png, but couldn't turn Wallspan on: boom")
     }
 
-    func testADownloadingEntryJoinsOnceItHasDownloaded() {
-        let summary = notReady(offered: true, downloading: true, readyToo: true)
-        XCTAssertTrue(summary.details.contains("The Lake joins once it has downloaded."))
-        XCTAssertFalse(summary.showsSettingsLink)
-    }
-
-    func testAnOfferedEntryIsToldToDownloadFromItsPreview() {
-        let summary = notReady(offered: true, readyToo: true)
-        XCTAssertTrue(summary.details.contains(
-            "The Lake is not downloaded yet; download it from its preview to use it."))
-        XCTAssertFalse(summary.showsSettingsLink)
-    }
-
-    func testAnEntryWithNoOfferIsToldToUseSystemSettingsAndNeverToDownload() {
-        let summary = notReady(offered: false, readyToo: true)
-        let line = summary.details.first { $0.hasPrefix("The Lake") }
-        XCTAssertEqual(line, "The Lake is not downloaded and Wallspan can't download it; "
-                       + "pick it once in System Settings to use it.")
-        XCTAssertTrue(summary.showsSettingsLink)
-        XCTAssertFalse(line?.contains("download it from") == true)
-        XCTAssertFalse(line?.contains("joins once") == true)
-        XCTAssertEqual(summary.headline, "Keeps Sonoma on every desktop and display.")
-    }
-
-    func testAMixOfStatesWordsEachEntryOnItsOwn() {
-        let list = [
-            wallpaper("Sonoma"), wallpaper("A", local: false), wallpaper("B", local: false),
-            wallpaper("C", local: false),
-        ]
-        let summary = C.summarize(inputs(
-            list, ticked: ["system:Sonoma", "system:A", "system:B", "system:C"],
-            offers: ["A": offer("A"), "B": offer("B")], downloading: "A"))
-        XCTAssertEqual(summary.details.prefix(3).map { $0 }, [
-            "A joins once it has downloaded.",
-            "B is not downloaded yet; download it from its preview to use it.",
-            "C is not downloaded and Wallspan can't download it; pick it once in System Settings to use it.",
+    func testClickShowsAndTurnsWallspanOn() throws {
+        // Wallspan off, Rotate off, the folder rotating: show, then turn Wallspan on.
+        var cycling = off
+        cycling.paused = true
+        let folderMode = situation(
+            selection: selection(stored("Sonoma"), active: false), folder: [folderA, folderB],
+            cycling: cycling)
+        let change = try XCTUnwrap(C.click(tile("file:\(folderA)", in: folderMode), folderMode).change)
+        XCTAssertEqual(change.commands, [
+            ["show", folderA], ["agent", "install", "--binary", "/a/wallspan"],
         ])
-        XCTAssertTrue(summary.showsSettingsLink)
+        XCTAssertEqual(change.shows, "file:\(folderA)")
+        XCTAssertNil(change.rotationEdit)
+
+        // Rotate on, a list in use, the wallpaper not in it: it joins the list first.
+        let listed = situation(selection: selection(stored("Sonoma", "Big Sur")), cycling: onThisCopy)
+        let joined = try XCTUnwrap(C.click(tile("system:Dune", in: listed), listed).change)
+        XCTAssertEqual(joined.commands, [
+            ["select", "set", "system:Sonoma", "system:Big Sur", "system:Dune"],
+            ["show", "system:Dune"],
+        ])
+        XCTAssertEqual(joined.rotationEdit, C.RotationEdit(id: "system:Dune", joins: true))
+
+        // One already in the rotation, or Rotate off: show and nothing else.
+        XCTAssertEqual(commands(C.click(tile("system:Sonoma", in: listed), listed)),
+                       [["show", "system:Sonoma"]])
+        var paused = onThisCopy
+        paused.paused = true
+        let held = situation(selection: selection(stored("Sonoma")), cycling: paused)
+        XCTAssertEqual(commands(C.click(tile("system:Dune", in: held), held)),
+                       [["show", "system:Dune"]])
+
+        // The folder rotating with no list: a built-in joins with the folder kept.
+        let folderJoin = situation(
+            selection: selection([], active: false), folder: [folderA], cycling: onThisCopy)
+        XCTAssertEqual(commands(C.click(tile("system:Dune", in: folderJoin), folderJoin)),
+                       [["select", "set", "system:Dune", "--with-folder"], ["show", "system:Dune"]])
+        XCTAssertEqual(commands(C.click(tile("file:\(folderA)", in: folderJoin), folderJoin)),
+                       [["show", folderA]])
+
+        // A tile that is not downloaded cannot be shown.
+        let notReady = situation([wallpaper("Big Sur", local: false)], selection: selection([], active: false),
+                                 folder: [folderA])
+        XCTAssertNil(commands(C.click(tile("system:Big Sur", in: notReady), notReady)))
     }
 
-    func testNothingUsableWithAnOfferSaysToDownloadFirstAndDisablesApply() {
-        for downloading in [false, true] {
-            let summary = notReady(offered: true, downloading: downloading)
-            XCTAssertFalse(summary.canApply)
-            XCTAssertEqual(summary.headline,
-                           "Download a ticked wallpaper first, or tick one that is ready.")
+    func testClickWritesTheListWhenShowAloneCannot() throws {
+        // selection.json cannot be read: only `select set` replaces it.
+        let unreadable = situation(selection: nil, folder: [folderA], cycling: onThisCopy)
+        XCTAssertEqual(commands(C.click(tile("system:Dune", in: unreadable), unreadable)),
+                       [["select", "set", "system:Dune"], ["show", "system:Dune"]])
+
+        // No folder and no list in use: nothing could run, so the list holds this one.
+        let empty = situation(selection: selection([], active: false), cycling: off)
+        XCTAssertEqual(
+            commands(C.click(tile("system:Dune", in: empty), empty)),
+            [["select", "set", "system:Dune"], ["show", "system:Dune"],
+             ["agent", "install", "--binary", "/a/wallspan"]])
+
+        // A list that is off keeps its entries out of the new one.
+        let stale = situation(selection: selection(stored("Sonoma"), active: false), cycling: onThisCopy)
+        XCTAssertEqual(commands(C.click(tile("system:Dune", in: stale), stale)),
+                       [["select", "set", "system:Dune"], ["show", "system:Dune"]])
+    }
+
+    func testTicksKeepStoredEntriesAndIncludeFolder() {
+        // A tick with the whole folder on passes only the stored entries, with no flag.
+        let both = situation(
+            selection: selection(stored("Sonoma"), includeFolder: true), folder: [folderA, folderB])
+        XCTAssertEqual(commands(C.tick(tile("system:Dune", in: both), both)),
+                       [["select", "set", "system:Sonoma", "system:Dune"]])
+
+        // A tick from folder mode passes the entry and --with-folder.
+        let folderMode = situation(selection: selection([], active: false), folder: [folderA, folderB])
+        XCTAssertEqual(commands(C.tick(tile("system:Dune", in: folderMode), folderMode)),
+                       [["select", "set", "system:Dune", "--with-folder"]])
+
+        // Unticking a folder image while the whole folder rotates writes the rest out.
+        XCTAssertEqual(commands(C.untick("file:\(folderA)", both)),
+                       [["select", "set", "system:Sonoma", folderB, "--without-folder"]])
+        XCTAssertEqual(commands(C.untick("file:\(folderA)", folderMode)),
+                       [["select", "set", folderB, "--without-folder"]])
+        // The folder's only image, with nothing else: the never-empty rule.
+        let single = situation(selection: selection([], active: false), folder: [folderA])
+        XCTAssertEqual(C.untick("file:\(folderA)", single), .blocked(C.keepOneHint))
+
+        // Unticking a stored entry keeps the others and the stored includeFolder.
+        let several = situation(selection: selection(stored("Sonoma", "Big Sur", "Dune")))
+        XCTAssertEqual(commands(C.untick("system:Big Sur", several)),
+                       [["select", "set", "system:Sonoma", "system:Dune"]])
+
+        // [A], includeFolder on, the folder has images: the folder alone is the rotation.
+        let lastWithFolder = situation(
+            selection: selection(stored("Sonoma"), includeFolder: true), folder: [folderA])
+        XCTAssertEqual(commands(C.untick("system:Sonoma", lastWithFolder)),
+                       [["select", "set", "--with-folder"]])
+
+        // [A (missing), B], includeFolder on: the same.
+        let missingFirst = situation(
+            selection: selection(
+                [entry("system", "Gone", problem: "system_wallpaper_not_found"), entry("system", "Sonoma")],
+                includeFolder: true),
+            folder: [folderA])
+        XCTAssertEqual(commands(C.untick("system:Sonoma", missingFirst)),
+                       [["select", "set", "--with-folder"]])
+
+        // The same with includeFolder off: disabled, no step.
+        let noFolder = situation(selection: selection(
+            [entry("system", "Gone", problem: "system_wallpaper_not_found"), entry("system", "Sonoma")]),
+            folder: [folderA])
+        XCTAssertEqual(C.rotation(noFolder).count, 2)
+        XCTAssertEqual(C.untick("system:Sonoma", noFolder), .blocked(C.keepOneHint))
+        // Dropping the missing one is fine: it only removes what the CLI would refuse.
+        XCTAssertEqual(commands(C.untick("system:Gone", noFolder)), [["select", "set", "system:Sonoma"]])
+
+        // [A], includeFolder on, the folder empty: disabled.
+        let emptyFolder = situation(
+            selection: selection(stored("Sonoma"), includeFolder: true), folder: [])
+        XCTAssertEqual(C.untick("system:Sonoma", emptyFolder), .blocked(C.keepOneHint))
+
+        // A single entry with no folder: disabled too.
+        let one = situation(selection: selection(stored("Sonoma")))
+        XCTAssertEqual(C.untick("system:Sonoma", one), .blocked(C.keepOneHint))
+    }
+
+    func testTheTickOfTheLastWallpaperIsOffWithTheKeepOneReason() {
+        // The tile's tick, T key, menu item and VoiceOver action all key off this.
+        let one = situation(selection: selection(stored("Sonoma")))
+        XCTAssertEqual(C.tickBlock(tile("system:Sonoma", in: one), one), C.keepOneHint)
+        XCTAssertNil(C.tickBlock(tile("system:Dune", in: one), one))
+
+        let two = situation(selection: selection(stored("Sonoma", "Dune")))
+        XCTAssertNil(C.tickBlock(tile("system:Sonoma", in: two), two))
+
+        // The folder's only image rotating alone.
+        let single = situation(selection: selection([], active: false), folder: [folderA])
+        XCTAssertEqual(C.tickBlock(tile("file:\(folderA)", in: single), single), C.keepOneHint)
+
+        // The last stored entry with the whole folder on can still go: the folder remains.
+        let withFolder = situation(
+            selection: selection(stored("Sonoma"), includeFolder: true), folder: [folderA])
+        XCTAssertNil(C.tickBlock(tile("system:Sonoma", in: withFolder), withFolder))
+    }
+
+    func testDownloadStatesAreDrawnOverThePicture() {
+        let list = [wallpaper("Ready"), wallpaper("Plain", local: false),
+                    wallpaper("Offered", local: false), wallpaper("Busy", local: false),
+                    wallpaper("Failed", local: false)]
+        let shown = tiles(
+            list, offers: ["Offered": offer("Offered", size: 12_000_000), "Busy": offer("Busy"),
+                           "Failed": offer("Failed")],
+            failures: ["Failed": "disk full"], downloading: "Busy")
+        func overlay(_ name: String, fraction: Double = 0.426, verifying: Bool = false) -> C.TileOverlay? {
+            C.overlay(for: shown.first { $0.name == name }!, offerBytes: 12_000_000,
+                      fraction: fraction, verifying: verifying)
         }
+        XCTAssertNil(overlay("Ready"))
+        XCTAssertEqual(overlay("Plain"), .notDownloaded)
+        XCTAssertEqual(overlay("Offered"), .offer(label: "Download · 12 MB"))
+        XCTAssertEqual(overlay("Failed"), .failed(message: "disk full", retry: "Download · 12 MB"))
+        XCTAssertEqual(overlay("Busy"), .progress(text: "Downloading 42%", fraction: 0.426))
+        XCTAssertEqual(overlay("Busy", verifying: true), .progress(text: "Verifying…", fraction: nil))
     }
 
-    func testNothingUsableWithNoOfferPointsToSystemSettings() {
-        let summary = notReady(offered: false)
-        XCTAssertFalse(summary.canApply)
-        XCTAssertEqual(summary.headline, "None of the ticked wallpapers is downloaded. Pick them "
-                       + "once in System Settings, or tick one that is ready.")
-        XCTAssertTrue(summary.showsSettingsLink)
-        XCTAssertFalse(summary.headline.contains("download it from"))
-        XCTAssertFalse(summary.details.joined().contains("download it from"))
-        XCTAssertFalse(summary.details.joined().contains("joins once"))
+    func testTheNextWallpaperGoesUpWhenTheOneUpLeavesTheRotation() {
+        let s = situation(selection: selection(stored("Sonoma", "Big Sur", "Dune")))
+        let items = C.rotation(s)
+        XCTAssertEqual(C.nextUp(afterRemoving: "system:Sonoma", from: items, tiles: s.tiles), "system:Big Sur")
+        XCTAssertEqual(C.nextUp(afterRemoving: "system:Big Sur", from: items, tiles: s.tiles), "system:Sonoma")
+
+        // One that cannot be shown is passed over, and with none left there is no guess.
+        let notReady = situation([WallpaperChoiceTests.wallpaperStatic("Sonoma"),
+                                  wallpaper("Big Sur", local: false)],
+                                 selection: selection(stored("Sonoma", "Big Sur")))
+        XCTAssertNil(C.nextUp(afterRemoving: "system:Sonoma", from: C.rotation(notReady), tiles: notReady.tiles))
+        let missing = situation(selection: selection(
+            [entry("system", "Sonoma"), entry("system", "Gone", problem: "system_wallpaper_not_found")]))
+        XCTAssertNil(C.nextUp(afterRemoving: "system:Sonoma", from: C.rotation(missing), tiles: missing.tiles))
+
+        // Folder mode: the next folder image.
+        let folderMode = situation(selection: selection([], active: false), folder: [folderB, folderA])
+        XCTAssertEqual(C.nextUp(afterRemoving: "file:\(folderA)", from: C.rotation(folderMode),
+                                tiles: folderMode.tiles), "file:\(folderB)")
+
+        // The window then waits for the cycler to put something else up.
+        let tiles = s.tiles
+        XCTAssertFalse(C.hasLeft("system:Sonoma", showing: "system:Sonoma", currentImage: nil, tiles: tiles))
+        XCTAssertFalse(C.hasLeft("system:Sonoma", showing: nil, currentImage: "/System/Sonoma.heic", tiles: tiles))
+        XCTAssertTrue(C.hasLeft("system:Sonoma", showing: nil, currentImage: "/System/Big Sur.heic", tiles: tiles))
+        XCTAssertTrue(C.hasLeft("system:Sonoma", showing: nil, currentImage: "/elsewhere.png", tiles: tiles))
     }
 
-    func testTheSettingsLinkShowsForAnyTileThatCanBeNeitherDownloadedNorApplied() {
-        let list = [wallpaper("Sonoma"), wallpaper("Big Sur", local: false)]
-        for mode in [C.Mode.ticked, .folder] {
-            let none = C.summarize(inputs(list, mode: mode))
-            XCTAssertTrue(none.showsSettingsLink, "unticked, \(mode)")
-            let ticked = C.summarize(inputs(list, ticked: ["system:Sonoma"], mode: mode))
-            XCTAssertTrue(ticked.showsSettingsLink, "another tile ticked, \(mode)")
+    func testTickAndWholeFolderTurnWallspanOn() {
+        let listed = situation(selection: selection(stored("Sonoma")), folder: [folderA], cycling: off)
+        XCTAssertEqual(
+            commands(C.tick(tile("system:Dune", in: listed), listed)),
+            [["select", "set", "system:Sonoma", "system:Dune"],
+             ["agent", "install", "--binary", "/a/wallspan"]])
+
+        var paused = off
+        paused.paused = true
+        let pausedListed = situation(
+            selection: selection(stored("Sonoma")), folder: [folderA], cycling: paused)
+        XCTAssertEqual(
+            commands(C.setWholeFolder(true, pausedListed)),
+            [["select", "set", "system:Sonoma", "--with-folder"], ["resume"],
+             ["agent", "install", "--binary", "/a/wallspan"]])
+
+        // Already on this copy: nothing to install.
+        let running = situation(selection: selection(stored("Sonoma")), folder: [folderA])
+        XCTAssertEqual(commands(C.tick(tile("system:Dune", in: running), running)),
+                       [["select", "set", "system:Sonoma", "system:Dune"]])
+
+        // Unticking never turns anything on.
+        let several = situation(selection: selection(stored("Sonoma", "Dune")), cycling: off)
+        XCTAssertEqual(commands(C.untick("system:Dune", several)), [["select", "set", "system:Sonoma"]])
+    }
+
+    func testAgentStartedBeforeBinaryNeedsRestart() {
+        let t0 = Date(timeIntervalSince1970: 1_000)
+        XCTAssertTrue(C.agentStartedBeforeBinary(started: t0, binaryModified: t0.addingTimeInterval(5)))
+        XCTAssertFalse(C.agentStartedBeforeBinary(started: t0.addingTimeInterval(5), binaryModified: t0))
+        XCTAssertFalse(C.agentStartedBeforeBinary(started: t0, binaryModified: t0))
+        XCTAssertFalse(C.agentStartedBeforeBinary(started: nil, binaryModified: t0))
+        XCTAssertFalse(C.agentStartedBeforeBinary(started: t0, binaryModified: nil))
+
+        // The next click carries an `agent install` for an agent that predates show.
+        var stale = onThisCopy
+        stale.agentStale = true
+        let s = situation(selection: selection(stored("Sonoma")), cycling: stale)
+        XCTAssertEqual(commands(C.click(tile("system:Sonoma", in: s), s)),
+                       [["show", "system:Sonoma"], ["agent", "install", "--binary", "/a/wallspan"]])
+        XCTAssertEqual(commands(C.tick(tile("system:Dune", in: s), s))?.last,
+                       ["agent", "install", "--binary", "/a/wallspan"])
+        XCTAssertEqual(commands(C.setWholeFolder(true, situation(
+            selection: selection(stored("Sonoma")), folder: [folderA], cycling: stale)))?.last,
+                       ["agent", "install", "--binary", "/a/wallspan"])
+        // An untick leaves the agent alone, and a fresh agent is never restarted.
+        XCTAssertEqual(commands(C.untick("system:Sonoma", situation(
+            selection: selection(stored("Sonoma", "Dune")), cycling: stale))),
+                       [["select", "set", "system:Dune"]])
+        let fresh = situation(selection: selection(stored("Sonoma")), cycling: onThisCopy)
+        XCTAssertEqual(commands(C.click(tile("system:Sonoma", in: fresh), fresh)),
+                       [["show", "system:Sonoma"]])
+
+        // A stale agent on a newer copy is restarted on that copy.
+        var newer = stale
+        newer.agentOnResolvedBinary = false
+        newer.agentOnNewerBinary = true
+        newer.agentProgram = "/new/wallspan"
+        let n = situation(selection: selection(stored("Sonoma")), cycling: newer)
+        XCTAssertEqual(commands(C.click(tile("system:Sonoma", in: n), n))?.last,
+                       ["agent", "install", "--binary", "/new/wallspan"])
+    }
+
+    func testCLIWithoutShowIsReadOnly() throws {
+        XCTAssertFalse(C.canShow(try version(#"["status","system","select"]"#)))
+        XCTAssertFalse(C.canShow(try version("[]")))
+        XCTAssertTrue(C.canShow(try version(#"["status","select","show"]"#)))
+
+        let s = situation(selection: selection(stored("Sonoma", "Dune")), folder: [folderA],
+                          canShow: false)
+        XCTAssertNil(commands(C.click(tile("system:Sonoma", in: s), s)))
+        XCTAssertNil(commands(C.tick(tile("system:Big Sur", in: s), s)))
+        XCTAssertNil(commands(C.untick("system:Dune", s)))
+        XCTAssertNil(commands(C.setWholeFolder(true, s)))
+        XCTAssertNil(commands(C.setWallspan(true, s)))
+        XCTAssertNil(commands(C.setRotate(false, s)))
+        XCTAssertNil(commands(C.setInterval("5m", s)))
+        XCTAssertNil(commands(C.next(s)))
+        XCTAssertFalse(C.wholeFolder(s).enabled)
+        XCTAssertFalse(C.nextEnabled(s))
+    }
+
+    func testStageFitsAnyDisplayArrangement() throws {
+        func display(_ x: Double, _ y: Double, _ w: Double, _ h: Double) throws -> Contract.Display {
+            try JSONDecoder().decode(Contract.Display.self, from: Data(
+                #"{"uuid":"d\#(x)\#(y)","originMM":[\#(x),\#(y)],"sizeMM":[\#(w),\#(h)]}"#.utf8))
         }
+        let box = CGSize(width: 600, height: 150)
+        func check(_ stage: C.Stage, count: Int, file: StaticString = #filePath, line: UInt = #line) {
+            XCTAssertEqual(stage.panels.count, count, file: file, line: line)
+            let bounds = CGRect(origin: .zero, size: box).insetBy(dx: -0.001, dy: -0.001)
+            for panel in stage.panels {
+                XCTAssertTrue(bounds.contains(panel), "\(panel) outside \(box)", file: file, line: line)
+                XCTAssertTrue(stage.union.insetBy(dx: -0.001, dy: -0.001).contains(panel),
+                              file: file, line: line)
+            }
+        }
+
+        let one = C.stage([try display(0, 0, 600, 340)], fitting: box)
+        check(one, count: 1)
+        XCTAssertEqual(one.panels[0].width / one.panels[0].height, 600.0 / 340.0, accuracy: 0.001)
+        XCTAssertEqual(one.panels[0].height, 150, accuracy: 0.001)
+
+        // Side by side, the right one smaller and aligned to the bottom (y runs up).
+        let pair = C.stage(
+            [try display(0, 0, 700, 400), try display(700, 0, 500, 300)], fitting: box)
+        check(pair, count: 2)
+        XCTAssertLessThanOrEqual(pair.panels[0].maxX, pair.panels[1].minX + 0.001)
+        XCTAssertEqual(pair.panels[0].maxY, pair.panels[1].maxY, accuracy: 0.001)
+        XCTAssertLessThan(pair.panels[1].height, pair.panels[0].height)
+        XCTAssertEqual(pair.panels[1].width / pair.panels[0].width, 500.0 / 700.0, accuracy: 0.001)
+
+        // Stacked: the one with the higher origin is drawn above.
+        let stack = C.stage(
+            [try display(0, 0, 600, 340), try display(0, 340, 600, 340)], fitting: box)
+        check(stack, count: 2)
+        XCTAssertLessThanOrEqual(stack.panels[1].maxY, stack.panels[0].minY + 0.001)
+
+        // A gap between displays is kept in the union.
+        let gap = C.stage(
+            [try display(0, 0, 500, 300), try display(600, 0, 500, 300)], fitting: box)
+        XCTAssertGreaterThan(gap.panels[1].minX - gap.panels[0].maxX, 1)
+
+        // No layout: one rectangle, still inside the box.
+        let none = C.stage([], fitting: box)
+        check(none, count: 1)
+        XCTAssertEqual(none.union, none.panels[0])
+        // A display with no size cannot be drawn.
+        check(C.stage([try display(0, 0, 0, 0)], fitting: box), count: 1)
     }
 
-    func testTheSettingsLinkIsHiddenWhenEveryMissingTileIsOfferedOrNothingIsMissing() {
-        let list = [wallpaper("Sonoma"), wallpaper("Big Sur", local: false)]
-        XCTAssertFalse(C.summarize(inputs(list, offers: ["Big Sur": offer("Big Sur")])).showsSettingsLink)
-        XCTAssertFalse(C.summarize(inputs([wallpaper("Sonoma")])).showsSettingsLink)
+    // MARK: - switches and the rest of the window
+
+    func testTheWallspanSwitchExplainsWhenItCannotBeUsed() {
+        let terminal = situation(selection: selection([], active: false), folder: [folderA],
+                                 cycling: C.Cycling(running: true, resolvedBinary: "/a/wallspan"))
+        XCTAssertEqual(C.wallspanBlock(terminal),
+                       "A `wallspan cycle` running in a terminal is doing this. Stop it there first.")
+        let noFolder = situation(selection: selection([], active: false), cycling: off)
+        XCTAssertEqual(C.wallspanBlock(noFolder), "Choose a folder first.")
+        // A list in use is enough to run.
+        let listed = situation(selection: selection(stored("Sonoma")), cycling: off)
+        XCTAssertNil(C.wallspanBlock(listed))
+        XCTAssertEqual(commands(C.setWallspan(true, listed)),
+                       [["agent", "install", "--binary", "/a/wallspan"]])
+        let on = situation(selection: selection(stored("Sonoma")), cycling: onThisCopy)
+        XCTAssertEqual(commands(C.setWallspan(false, on)), [["agent", "uninstall"]])
+        XCTAssertEqual(commands(C.setRotate(false, on)), [["pause"]])
+        XCTAssertEqual(commands(C.setRotate(true, on)), [["resume"]])
+        XCTAssertEqual(commands(C.setInterval("1h", on)), [["config", "set", "--interval", "1h"]])
+        XCTAssertEqual(C.setFolder("/Users/x/Pictures").commands,
+                       [["config", "set", "--dir", "/Users/x/Pictures"]])
     }
 
-    func testANotDownloadedEntryIsStillPassedBackSoItJoinsLater() {
-        let summary = notReady(offered: true, readyToo: true)
-        XCTAssertEqual(summary.plan?.selection, .list(["system:The Lake", "system:Sonoma"]))
+    func testNextAndTheStatusLine() {
+        let one = situation(selection: selection(stored("Sonoma")))
+        XCTAssertFalse(C.nextEnabled(one))
+        XCTAssertEqual(C.statusLine(one, intervalSeconds: 900), "Stays up on every desktop")
+        let two = situation(selection: selection(stored("Sonoma", "Dune")))
+        XCTAssertTrue(C.nextEnabled(two))
+        XCTAssertEqual(C.statusLine(two, intervalSeconds: 900), "Rotating 2, every 15 minutes")
+        var paused = onThisCopy
+        paused.paused = true
+        XCTAssertEqual(C.statusLine(situation(selection: selection(stored("Sonoma", "Dune")), cycling: paused),
+                                    intervalSeconds: 900), "Stays up on every desktop")
+        let offState = situation(selection: selection(stored("Sonoma", "Dune")), cycling: off)
+        XCTAssertEqual(C.statusLine(offState, intervalSeconds: 900), "Wallspan is off")
+        XCTAssertFalse(C.nextEnabled(offState))
+        XCTAssertEqual(C.rotationTitle(count: 3, rotating: true), "In rotation (3)")
+        XCTAssertEqual(C.rotationTitle(count: 3, rotating: false), "Saved rotation (3)")
+        XCTAssertEqual(C.rotationHint(count: 3, rotateOn: false), "Turn on Rotate to use it.")
+        XCTAssertEqual(C.rotationHint(count: 3, rotateOn: true), "Click one to show it now.")
+        XCTAssertEqual(C.rotationHint(count: 1, rotateOn: true), "Tick more below to rotate.")
+        XCTAssertEqual(C.presetFlag(forSeconds: 3600), "1h")
+        XCTAssertNil(C.presetFlag(forSeconds: 5400))
     }
 
-    // MARK: - entries Apply cannot pass back
-
-    func testMissingEntriesAreReportedAsRemoved() {
-        var i = inputs([wallpaper("Sonoma")], ticked: ["system:Sonoma"])
-        i.extras = [.init(id: "file:/gone.png", label: "gone.png", status: .missing)]
-        let summary = C.summarize(i)
-        XCTAssertTrue(summary.details.contains("Removes 1 missing wallpaper from your list."))
-        XCTAssertEqual(summary.plan?.selection, .list(["system:Sonoma"]))
+    func testCurrentWallpaperComesFromShowingThenFromTheFile() {
+        let shown = tiles([wallpaper("Sonoma")]) + C.folderTiles(from: [.init(path: "/P/a.png")])
+        XCTAssertEqual(C.currentID(showing: "system:Sonoma", currentImage: nil, tiles: shown), "system:Sonoma")
+        XCTAssertEqual(C.currentID(showing: "file:/P/./a.png", currentImage: nil, tiles: shown), "file:/P/a.png")
+        XCTAssertEqual(C.currentID(showing: nil, currentImage: "/System/Sonoma.heic", tiles: shown),
+                       "system:Sonoma")
+        XCTAssertEqual(C.currentID(showing: nil, currentImage: "/P/a.png", tiles: shown), "file:/P/a.png")
+        XCTAssertNil(C.currentID(showing: nil, currentImage: "/elsewhere.png", tiles: shown))
+        XCTAssertNil(C.currentID(showing: nil, currentImage: nil, tiles: shown))
     }
 
-    func testUnknownEntriesAreNamedOnTheButton() {
-        var i = inputs([wallpaper("Sonoma")], ticked: ["system:Sonoma"])
-        i.extras = [.init(id: "unknown:0", label: "x", status: .unknown)]
-        XCTAssertEqual(C.summarize(i).applyTitle, "Apply and Remove 1 Unknown Entry")
-        i.extras.append(.init(id: "unknown:1", label: "y", status: .unknown))
-        XCTAssertEqual(C.summarize(i).applyTitle, "Apply and Remove 2 Unknown Entries")
-        i.mode = .folder
-        XCTAssertEqual(C.summarize(i).applyTitle, "Apply")
+    func testTheSideListHighlightsTheSectionInViewAndTheLastAtTheEnd() {
+        let tops: [(C.Section, CGFloat)] = [(.folder, -400), (.dynamic, 20), (.still, 600)]
+        XCTAssertEqual(C.activeSection(tops: tops, atEnd: false), .dynamic)
+        XCTAssertEqual(C.activeSection(tops: [(.folder, 0), (.dynamic, 300), (.still, 700)], atEnd: false), .folder)
+        // A Still section shorter than the window never reaches the top; the end lights it.
+        XCTAssertEqual(C.activeSection(tops: tops, atEnd: true), .still)
+        XCTAssertNil(C.activeSection(tops: [], atEnd: true))
     }
 
-    // MARK: - cycling
-
-    private func apply(
-        _ cycling: C.Cycling, mode: C.Mode = .ticked
-    ) -> C.Summary {
-        C.summarize(inputs([wallpaper("Sonoma")], ticked: ["system:Sonoma"], mode: mode, cycling: cycling))
-    }
-
-    func testARunningAgentOnThisCopyAppliesOnly() {
-        let summary = apply(runningOnThisCopy)
-        XCTAssertEqual(summary.applyTitle, "Apply")
-        XCTAssertNil(summary.plan?.installBinary)
-        XCTAssertFalse(summary.plan?.resume ?? true)
-        XCTAssertTrue(summary.details.contains("Takes effect within about 5 seconds."))
-    }
-
-    func testARunningAgentOnANewerCopyIsNeverSwitched() {
-        var c = runningOnThisCopy
-        c.agentOnResolvedBinary = false
-        c.agentOnNewerBinary = true
-        let summary = apply(c)
-        XCTAssertEqual(summary.applyTitle, "Apply")
-        XCTAssertNil(summary.plan?.installBinary)
-    }
-
-    func testPausedAddsResume() {
-        var c = runningOnThisCopy
-        c.paused = true
-        let summary = apply(c)
-        XCTAssertEqual(summary.applyTitle, "Apply and Resume")
-        XCTAssertEqual(summary.plan?.resume, true)
-    }
-
-    func testALoadedAgentThatIsNotRunningIsRestarted() {
-        var c = runningOnThisCopy
-        c.running = false
-        let summary = apply(c)
-        XCTAssertEqual(summary.applyTitle, "Apply and Restart Cycling")
-        XCTAssertEqual(summary.plan?.installBinary, "/a/wallspan")
-    }
-
-    func testARestartKeepsANewerAgentsBinaryButRepairsAMissingOne() {
-        var c = C.Cycling(
-            running: false, agentLoaded: true, agentProgram: "/new/wallspan",
-            agentProgramExists: true, agentOnNewerBinary: true, resolvedBinary: "/a/wallspan")
-        XCTAssertEqual(apply(c).plan?.installBinary, "/new/wallspan")
-        c.agentProgramExists = false
-        XCTAssertEqual(apply(c).plan?.installBinary, "/a/wallspan")
-    }
-
-    func testAnAgentOnAnotherCopyIsSwitchedToThisOne() {
-        let c = C.Cycling(
-            running: true, agentLoaded: true, agentProgram: "/old/wallspan",
-            agentProgramExists: true, resolvedBinary: "/a/wallspan")
-        let summary = apply(c)
-        XCTAssertEqual(summary.applyTitle, "Apply and Switch Cycling to This Copy")
-        XCTAssertEqual(summary.plan?.installBinary, "/a/wallspan")
-    }
-
-    func testNothingRunningTurnsOnBackgroundCyclingAndSaysWhy() {
-        let summary = apply(C.Cycling(resolvedBinary: "/a/wallspan"))
-        XCTAssertEqual(summary.applyTitle, "Apply and Turn On Cycling")
-        XCTAssertEqual(summary.plan?.installBinary, "/a/wallspan")
-        XCTAssertTrue(summary.details.contains(
-            "Wallspan keeps this up with background cycling, which keeps running after you quit "
-            + "Wallspan and across logins."))
-    }
-
-    func testATerminalCycleIsLeftAloneAndToldItWillPickItUp() {
-        let summary = apply(C.Cycling(running: true, resolvedBinary: "/a/wallspan"))
-        XCTAssertEqual(summary.applyTitle, "Apply")
-        XCTAssertNil(summary.plan?.installBinary)
-        XCTAssertTrue(summary.details.contains(
-            "A wallspan cycle in a terminal is running; it picks this up within about 5 seconds."))
-    }
-
-    func testSeveralActionsReadAsOneButton() {
-        XCTAssertEqual(C.title([]), "Apply")
-        XCTAssertEqual(C.title(["Resume"]), "Apply and Resume")
-        XCTAssertEqual(C.title(["Turn On Cycling", "Resume"]), "Apply, Turn On Cycling and Resume")
-        XCTAssertEqual(C.title(["A", "B", "C"]), "Apply, A, B and C")
-    }
-
-    func testWholeFolderGetsTheSameCyclingSteps() {
-        let summary = apply(C.Cycling(resolvedBinary: "/a/wallspan"), mode: .folder)
-        XCTAssertEqual(summary.applyTitle, "Apply and Turn On Cycling")
-        XCTAssertEqual(summary.plan?.selection, .folder)
-    }
-
-    func testAnOlderCLICannotApply() {
-        var i = inputs([wallpaper("Sonoma")], ticked: ["system:Sonoma"])
-        i.canSelect = false
-        XCTAssertFalse(C.summarize(i).canApply)
-        i.mode = .folder
-        XCTAssertFalse(C.summarize(i).canApply)
-    }
-
-    func testCanSelectNeedsTheSelectCommand() throws {
-        XCTAssertFalse(C.canSelect(try version(#"["status","system"]"#)))
-        XCTAssertFalse(C.canSelect(try version("[]")))
-        XCTAssertTrue(C.canSelect(try version(#"["status","select"]"#)))
-    }
-
-    // MARK: - after Apply
-
-    private func status(
-        running: Bool = true, source: String = "selection", lastError: String? = nil
-    ) throws -> Contract.Status {
-        let error = lastError.map { #""\#($0)""# } ?? "null"
-        return try JSONDecoder().decode(Contract.Status.self, from: Data(
-            #"{"running":\#(running),"source":"\#(source)","lastError":\#(error)}"#.utf8))
-    }
-
-    func testTheCyclerHavingPickedItUpIsSuccess() throws {
-        XCTAssertNil(C.outcome(expected: "selection", status: try status(), agentLoaded: true))
-        XCTAssertNil(C.outcome(expected: "folder", status: try status(source: "folder"), agentLoaded: true))
-    }
-
-    func testATerminalCycleOnAFolderIsExplained() throws {
-        let text = C.outcome(
-            expected: "selection", status: try status(source: "folder"), agentLoaded: false)
-        XCTAssertEqual(text, "The wallspan cycle in the terminal was started with a folder, so it "
-                       + "keeps cycling that folder. Stop it there, then apply again.")
-    }
-
-    func testAnyOtherMismatchSaysItHasNotPickedItUpAndShowsTheError() throws {
-        XCTAssertEqual(
-            C.outcome(expected: "selection", status: try status(source: "folder"), agentLoaded: true),
-            "Cycling has not picked this up yet.")
-        XCTAssertEqual(
-            C.outcome(expected: "selection", status: try status(running: false), agentLoaded: true),
-            "Cycling has not picked this up yet.")
-        XCTAssertEqual(
-            C.outcome(expected: "selection",
-                      status: try status(source: "folder", lastError: "boom"), agentLoaded: true),
-            "Cycling has not picked this up yet. boom")
-        XCTAssertEqual(C.outcome(expected: "selection", status: nil, agentLoaded: true),
-                       "Cycling has not picked this up yet.")
+    func testCyclingStepsAreWorded() {
+        XCTAssertEqual(C.cyclingStep(off).does, "turn Wallspan on")
+        XCTAssertEqual(C.cyclingStep(off).install, "/a/wallspan")
+        XCTAssertNil(C.cyclingStep(onThisCopy).install)
+        var notRunning = onThisCopy
+        notRunning.running = false
+        XCTAssertEqual(C.cyclingStep(notRunning).does, "restart Wallspan")
+        var other = onThisCopy
+        other.agentOnResolvedBinary = false
+        XCTAssertEqual(C.cyclingStep(other).does, "switch Wallspan to this copy of wallspan")
+        var newer = other
+        newer.agentOnNewerBinary = true
+        XCTAssertNil(C.cyclingStep(newer).install)
+        let terminal = C.Cycling(running: true, resolvedBinary: "/a/wallspan")
+        XCTAssertNil(C.cyclingStep(terminal).install)
     }
 
     // MARK: - menu and text
