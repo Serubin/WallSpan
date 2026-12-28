@@ -16,13 +16,19 @@ struct DarkBand<Content: View>: View {
     var leadingInset: CGFloat = 76
     var spacing: CGFloat = 8
     var bottomPadding: CGFloat = 16
+    /// Draws the wordmark in place of the title text; the title stays the window's name.
+    var showsWordmark = false
     @ViewBuilder var content: Content
 
     var body: some View {
         VStack(alignment: .leading, spacing: spacing) {
             HStack(spacing: 0) {
                 Color.clear.frame(width: leadingInset, height: 22)
-                Text(title).font(.system(size: 15, weight: .semibold))
+                if showsWordmark {
+                    Wordmark(metrics: .band, ink: .white)
+                } else {
+                    Text(title).font(.system(size: 15, weight: .semibold))
+                }
                 Spacer()
             }
             .padding(.top, 4)
@@ -42,7 +48,7 @@ struct TopBand: View {
     var body: some View {
         let ready = library.canShow && !library.busy
         let block = library.wallspanBlock
-        DarkBand(title: "Wallspan") {
+        DarkBand(title: "Wallspan", showsWordmark: true) {
             HStack(alignment: .center, spacing: 28) {
                 StageView(current: library.current, layout: library.layout)
                     .frame(maxWidth: .infinity, minHeight: 150, maxHeight: 150)

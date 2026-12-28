@@ -6,8 +6,8 @@ drawn in Swift — is derived from them, and should be regenerated rather than e
 | File | Use | Consumed by |
 | --- | --- | --- |
 | `wallspan-mark.svg` | Mark alone (232×126). Three panels cut from one continuous field. | nothing yet |
-| `wallspan-lockup-horizontal.svg` | Default lockup, dark ink. | nothing yet |
-| `wallspan-lockup-horizontal-onDark.svg` | Same, white ink. | nothing yet |
+| `wallspan-lockup-horizontal.svg` | Default lockup, dark ink. | `Sources/WallspanApp/Wordmark.swift` (wordmark only, transcribed, not loaded) |
+| `wallspan-lockup-horizontal-onDark.svg` | Same, white ink. | `Sources/WallspanApp/Wordmark.swift` (wordmark only, transcribed, not loaded) |
 | `wallspan-lockup-stacked.svg` | Square-ish crops, About box, avatars. | nothing yet |
 | `wallspan-lockup-stacked-onDark.svg` | Same, white ink. | nothing yet |
 | `wallspan-icon.svg` | App icon artwork, 96×96 at 22px corner radius. | `AppIcon.icns`, via `Scripts/make-icon.sh` |
@@ -51,6 +51,10 @@ bundling an image. A SwiftPM `resources:` declaration emits a separate
 `WallspanApp_WallspanApp.bundle` that `make-app.sh` does not copy into the app, so
 `NSImage(named:)` would work under `swift run` and return nil in the shipped bundle. If the
 glyph's geometry changes here, change it there too.
+
+`Wordmark.swift` is redrawn the same way: "Wall", the accent seam and a raised "span" in code,
+without the panels, which the app already draws as the displays. It sets the type at the
+SVG's -2.4 tracking per 72 pt, so a geometry change in the lockup SVGs has to be made there too.
 
 ## A note on the type
 
