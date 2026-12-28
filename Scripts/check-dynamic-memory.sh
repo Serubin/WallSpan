@@ -108,10 +108,10 @@ default: exit(2)
 }
 SWIFT
 
-# A job for `_render-dynamic`: SOURCE FRAMES DEST BACKING_W BACKING_H SCALE NATIVE_W NATIVE_H COUNT INDEX
+# A job for `_render-dynamic`: SOURCE FRAMES DEST BACKING_W BACKING_H SCALE NATIVE_W NATIVE_H COUNT INDEX BUILD
 cat > "$SCRATCH/job.py" <<'PY'
 import base64, json, os, plistlib, sys
-src, frames, dest, bw, bh, scale, nw, nh, count, index = sys.argv[1:]
+src, frames, dest, bw, bh, scale, nw, nh, count, index, build = sys.argv[1:]
 frames, bw, bh, scale, nw, nh, count, index = map(int, (frames, bw, bh, scale, nw, nh, count, index))
 st = os.stat(src)
 w, h = bw // scale, bh // scale
@@ -124,7 +124,7 @@ tags = plistlib.dumps({"h24": "YnBsaXN0MDDSAQIDBFFsUWQQABAB"}, fmt=plistlib.FMT_
 print(json.dumps({
     "source": src, "sourceSize": st.st_size, "sourceMTime": st.st_mtime, "frameCount": frames,
     "tags": base64.b64encode(tags).decode(), "entries": entries, "displayUUID": f"u{index}",
-    "decodeTarget": [w * count * scale, h * scale], "destination": dest,
+    "decodeTarget": [w * count * scale, h * scale], "destination": dest, "build": build,
 }))
 PY
 
@@ -168,7 +168,7 @@ child() {
     local home="$SCRATCH/home-$name-$index" ; mkdir -p "$home"
     local rdir="$home/Library/Application Support/wallspan/rendered/set"; mkdir -p "$rdir"
     local dest="$rdir/screen_u$index.heic"
-    python3 "$SCRATCH/job.py" "$FX/$fixture.heic" "$frames" "$dest" "$4" "$5" "$6" "$7" "$8" "$9" "$index" \
+    python3 "$SCRATCH/job.py" "$FX/$fixture.heic" "$frames" "$dest" "$4" "$5" "$6" "$7" "$8" "$9" "$index" "$BUILD" \
         > "$SCRATCH/job-$name-$index.json" || { fail "$name: could not write the job"; return; }
     local report
     report="$(env HOME="$home" CFFIXED_USER_HOME="$home" /usr/bin/time -l -o "$SCRATCH/time-$name" \
@@ -197,6 +197,7 @@ child() {
     rm -f "$dest"
 }
 
+BUILD="$("$BIN" _render-dynamic --build-id)" || { echo "no build id from $BIN" >&2; exit 1; }
 echo "synthetic children, one process each:"
 [ -n "$LIMIT" ] || LIMIT=2048
 child f16-native f16 16 6016 3384 1 6016 3384 1 0

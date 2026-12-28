@@ -12,12 +12,15 @@ public enum WallpaperError: Error, CustomStringConvertible {
     case ambiguous(name: String, candidates: [String])
     case renderFailed(String)
     case cancelled
+    /// The wallspan binary was replaced under a running process, so a render would mix builds.
+    case binaryReplaced(String)
 
     public var description: String {
         switch self {
         case .unsupported(let why): return why
         case .renderFailed(let why): return why
         case .cancelled: return "render cancelled"
+        case .binaryReplaced(let why): return why
         case .notDownloaded(let name):
             return "\"\(name)\" is not downloaded. Download it from the Wallpapers window in the "
                 + "Wallspan menu bar app, or pick it once in System Settings > Wallpaper, then "
