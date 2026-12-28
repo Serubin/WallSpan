@@ -35,7 +35,8 @@ struct AboutView: View {
                 .accessibilityHidden(true)
 
             VStack(alignment: .leading, spacing: 3) {
-                Text("Wallspan").font(.title2).fontWeight(.semibold)
+                Wordmark(metrics: .about, ink: Color(nsColor: .labelColor))
+                    .padding(.bottom, 3)
                 Text(info.appVersion.map { "Version \($0)" } ?? "Development build")
                     .font(.callout)
                     .foregroundStyle(.secondary)
