@@ -64,6 +64,18 @@ struct WallpaperView: View {
             Text("About \(consent.megabytes) MB from Apple (\(SystemDownload.host)). "
                  + "It is saved to \(consent.folder).")
         }
+        .alert(
+            library.removal?.title ?? "",
+            isPresented: Binding(
+                get: { library.removal != nil },
+                set: { if !$0 { library.removal = nil } }),
+            presenting: library.removal
+        ) { removal in
+            Button("Remove", role: .destructive) { library.confirmRemove(removal) }
+            Button("Cancel", role: .cancel) {}
+        } message: { removal in
+            Text(removal.message)
+        }
     }
 
     /// A column is a tile plus its padding; a scroller can take 16 pt off the width.
@@ -180,6 +192,18 @@ struct WallpaperView: View {
             }
             Spacer()
             Divider()
+            Button { settings.showCalibration() } label: {
+                HStack {
+                    Text("Calibrate…")
+                    Spacer()
+                }
+                .padding(.horizontal, 10).padding(.vertical, 6)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(!settings.hasCLI)
+            .help(SettingsModel.calibrateHelp(singleDisplay: settings.singleDisplay))
+            .accessibilityLabel("Calibrate")
             Button { route.page = .settings } label: {
                 HStack {
                     Text("Settings")
@@ -471,11 +495,13 @@ struct TileView: View {
     var move: (WallpaperChoice.Direction) -> Void
 
     private var actions: WallpaperChoice.TileActions {
-        var actions = WallpaperChoice.tileActions(tile, downloadBusy: library.download != nil)
+        var actions = WallpaperChoice.tileActions(
+            tile, downloadBusy: library.download != nil, canRemove: library.canRemove(tile))
         // An action is running its CLI steps; a click now would be dropped.
         if library.busy {
             actions.show = false
             actions.tick = false
+            actions.remove = false
         }
         return actions
     }
@@ -485,6 +511,8 @@ struct TileView: View {
     /// Set while taking this wallpaper out would empty the rotation.
     private var tickBlock: String? { showsTick ? library.tickBlock(tile) : nil }
     private var canToggleTick: Bool { showsTick && tickBlock == nil }
+    /// Why Remove Download is off for this tile; nil when it can run.
+    private var removeBlock: String? { actions.remove ? library.removeBlock(tile) : nil }
     private var skippedProblem: String? { library.skipped[tile.id] }
     private var needsSettings: Bool {
         tile.availability == .notDownloaded && !tile.hasOffer
@@ -589,6 +617,9 @@ struct TileView: View {
             }
             if actions.download { Button("Download") { library.requestDownload(tile.name) } }
             if actions.cancel { Button("Cancel download") { library.cancelDownload() } }
+            if actions.remove, removeBlock == nil {
+                Button("Remove Download") { library.requestRemove(tile) }
+            }
         }
     }
 
@@ -605,6 +636,11 @@ struct TileView: View {
             }
         }
         if actions.download { Button("Download…") { library.requestDownload(tile.name) } }
+        if actions.remove {
+            Button("Remove Download…", role: .destructive) { library.requestRemove(tile) }
+                .disabled(removeBlock != nil)
+            if let why = removeBlock { Text(why) }
+        }
     }
 
     private var failureHint: String? {

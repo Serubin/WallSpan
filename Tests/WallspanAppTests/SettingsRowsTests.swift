@@ -76,4 +76,80 @@ final class SettingsRowsTests: XCTestCase {
             "Check for Updates…", "About Wallspan",
         ])
     }
+
+    func testSizesReadInMegabytesAndNeverRoundToNothing() {
+        XCTAssertEqual(SettingsModel.sizeText(0), "0 MB")
+        XCTAssertEqual(SettingsModel.sizeText(1_000), "Less than 1 MB")
+        XCTAssertEqual(SettingsModel.sizeText(298_400_000), "298 MB")
+        XCTAssertEqual(SettingsModel.sizeText(1_250_000_000), "1.2 GB")
+    }
+
+    func testTheCacheAndTheDownloadsAreTwoSeparateLines() {
+        XCTAssertEqual(
+            SettingsModel.storageLines(.loaded(cacheBytes: 298_000_000, downloadBytes: 629_000_000)),
+            ["Drawn wallpapers: 298 MB", "Downloads: 629 MB"])
+        XCTAssertEqual(SettingsModel.storageLines(.unsupported), [SettingsModel.needsNewerTool])
+        XCTAssertEqual(SettingsModel.storageLines(.loading), ["Measuring…"])
+    }
+
+    func testClearCacheNeedsFiguresAndNothingRunning() {
+        let model = SettingsModel()
+        XCTAssertFalse(model.canClearCache)
+        model.storage = .unsupported
+        XCTAssertFalse(model.canClearCache)
+        model.storage = .loaded(cacheBytes: 1, downloadBytes: 2)
+        XCTAssertTrue(model.canClearCache)
+        model.clearingCache = true
+        XCTAssertFalse(model.canClearCache)
+    }
+
+    func testTheStorageRowJoinsTheListOnlyOnceItHasAState() {
+        let model = SettingsModel()
+        let before = model.itemTitles
+        model.storage = .loaded(cacheBytes: 5_000_000, downloadBytes: 7_000_000)
+        XCTAssertEqual(
+            model.itemTitles,
+            before + ["Drawn wallpapers: 5 MB", "Downloads: 7 MB", "Clear Cache"])
+    }
+
+    func testBothCalibrateButtonsShareTheSingleDisplayHelp() {
+        XCTAssertEqual(SettingsModel.calibrateHelp(singleDisplay: true),
+                       "Needs two or more displays to measure a bezel gap.")
+        XCTAssertEqual(SettingsModel.calibrateHelp(singleDisplay: false),
+                       "Line the picture up across the bezels.")
+    }
+
+    func testAnOutdatedAgentOffersARestartAndOtherErrorsExplainThemselves() {
+        func note(_ code: String) -> WallpaperLibrary.StorageNote {
+            WallpaperLibrary.storageNote(for: Contract.Failure(code: code, message: "raw"))
+        }
+        XCTAssertEqual(note("cycler_outdated"), .needsRestart)
+        XCTAssertEqual(note("cache_busy"),
+                       .failure("Wallspan is drawing a wallpaper. Try again in a moment."))
+        XCTAssertEqual(note("wallpaper_store_unreadable"),
+                       .failure("Couldn't tell which wallpapers are in use, so nothing was cleared."))
+        XCTAssertEqual(note("internal_error"), .failure("raw"))
+        // A foreground `wallspan cycle` is not an agent this app can restart.
+        let terminal = WallpaperLibrary.storageNote(
+            for: Contract.Failure(code: "cycler_outdated", message: "raw"), agentLoaded: false)
+        guard case .failure(let text) = terminal else { return XCTFail("expected a failure") }
+        XCTAssertTrue(text.contains("terminal"))
+    }
+
+    func testTheStorageReportDecodesWithAndWithoutTheClearFields() throws {
+        let json = #"""
+        {"cache":{"bytes":300,"sets":2,"calibrationBytes":10},
+         "downloads":{"bytes":600,"items":[{"name":"Sonoma","path":"/x","bytes":600}]},
+         "freedBytes":50,"removedSets":1,"keptSets":1}
+        """#
+        let full = try JSONDecoder().decode(Contract.Storage.self, from: Data(json.utf8))
+        XCTAssertEqual(full.cache.bytes, 300)
+        XCTAssertEqual(full.freedBytes, 50)
+        XCTAssertEqual(full.downloadBytes(named: "Sonoma"), 600)
+        XCTAssertNil(full.downloadBytes(named: "Dune"))
+        let plain = try JSONDecoder().decode(
+            Contract.Storage.self, from: Data(#"{"cache":{"bytes":1},"downloads":{"bytes":2}}"#.utf8))
+        XCTAssertNil(plain.freedBytes)
+        XCTAssertEqual(plain.downloads.items, [])
+    }
 }

@@ -798,6 +798,10 @@ final class WallpaperChoiceTests: XCTestCase {
         XCTAssertEqual(C.currentID(showing: nil, currentImage: "/System/Sonoma.heic", tiles: shown),
                        "system:Sonoma")
         XCTAssertEqual(C.currentID(showing: nil, currentImage: "/P/a.png", tiles: shown), "file:/P/a.png")
+        XCTAssertEqual(C.currentID(showing: nil, currentImage: "/elsewhere.heic",
+                                   currentEntry: "system:Ventura", tiles: shown), "system:Ventura")
+        XCTAssertNil(C.currentID(showing: nil, currentImage: "/elsewhere.png",
+                                 currentEntry: "file:/elsewhere.png", tiles: shown))
         XCTAssertNil(C.currentID(showing: nil, currentImage: "/elsewhere.png", tiles: shown))
         XCTAssertNil(C.currentID(showing: nil, currentImage: nil, tiles: shown))
     }
@@ -873,5 +877,112 @@ final class WallpaperChoiceTests: XCTestCase {
         XCTAssertEqual(go("g", .up), "e")
         XCTAssertNil(go("g", .down))
         XCTAssertNil(C.neighbor(of: "zz", in: sections, columns: 3, direction: .up))
+    }
+
+    // MARK: - removing a download
+
+    private func downloaded(_ name: String, source: String = "wallspan") -> Contract.SystemWallpaper {
+        Contract.SystemWallpaper(
+            name: name, kind: "dynamic", local: true, path: "/s/\(name).heic", source: source)
+    }
+
+    private func removable(
+        selection: Contract.Selection?, current: String? = nil, hasStorage: Bool = true,
+        cycling: C.Cycling? = nil
+    ) -> C.Situation {
+        var s = situation(
+            [downloaded("Mine"), downloaded("Apple", source: "macos"),
+             Self.wallpaperStatic("Bundled"), wallpaper("Later", local: false),
+             Self.wallpaperStatic("Sonoma"), Self.wallpaperStatic("Dune")],
+            selection: selection, folder: ["/P/a.png"], cycling: cycling)
+        s.hasStorage = hasStorage
+        s.currentID = current
+        return s
+    }
+
+    func testRemoveIsOfferedOnlyForADownloadWallspanMade() {
+        let s = removable(selection: selection(stored("Sonoma")))
+        let canRemove = Dictionary(uniqueKeysWithValues: s.tiles.map { ($0.name, C.canRemove($0, s)) })
+        XCTAssertEqual(canRemove["Mine"], true)
+        // macOS's own copy, a bundled file, a wallpaper not downloaded and a folder image.
+        for name in ["Apple", "Bundled", "Later", "a.png"] {
+            XCTAssertEqual(canRemove[name], false, name)
+        }
+        XCTAssertEqual(tile("system:Mine", in: s).source, "wallspan")
+        XCTAssertNil(tile("system:Later", in: s).source)
+        XCTAssertEqual(C.remove(tile("system:Apple", in: s), s), .blocked(""))
+    }
+
+    func testAnOlderCLIHasNothingToRemoveWith() {
+        let s = removable(selection: selection(stored("Sonoma")), hasStorage: false)
+        XCTAssertFalse(C.canRemove(tile("system:Mine", in: s), s))
+        XCTAssertEqual(C.remove(tile("system:Mine", in: s), s), .blocked(""))
+    }
+
+    func testRemovingOneOutsideTheRotationIsOneCommand() {
+        let s = removable(selection: selection(stored("Sonoma", "Dune")))
+        let mine = tile("system:Mine", in: s)
+        XCTAssertEqual(commands(C.remove(mine, s)), [["storage", "remove-download", "Mine"]])
+        XCTAssertNil(C.removeBlock(mine, s))
+        let text = C.removeConfirmation(mine, s, bytes: 629_000_000)
+        XCTAssertEqual(text.title, "Remove “Mine”?")
+        XCTAssertEqual(
+            text.message, "This frees 629 MB. You can download it again from Apple at any time.")
+    }
+
+    func testRemovingOneInTheRotationSaysItLeavesIt() {
+        let s = removable(selection: selection(stored("Mine", "Sonoma")))
+        let mine = tile("system:Mine", in: s)
+        XCTAssertEqual(commands(C.remove(mine, s)), [["storage", "remove-download", "Mine"]])
+        XCTAssertTrue(C.removeConfirmation(mine, s, bytes: nil).message
+            .contains("It is taken out of the rotation."))
+        XCTAssertFalse(C.removeConfirmation(mine, s, bytes: nil).message.contains("frees"))
+    }
+
+    func testTheLastOneInTheRotationCannotBeRemoved() {
+        let s = removable(selection: selection(stored("Mine")))
+        XCTAssertEqual(C.remove(tile("system:Mine", in: s), s), .blocked(C.keepOneHint))
+        XCTAssertEqual(C.removeBlock(tile("system:Mine", in: s), s), C.keepOneHint)
+    }
+
+    func testTheLastEntryIsFineWhenTheFolderStaysInTheRotation() {
+        let s = removable(selection: selection(stored("Mine"), includeFolder: true))
+        XCTAssertNotNil(C.remove(tile("system:Mine", in: s), s).change)
+    }
+
+    func testRemovingWhatIsUpMovesOnFirstThenRemoves() {
+        let s = removable(selection: selection(stored("Mine", "Sonoma")), current: "system:Mine")
+        let decision = C.remove(tile("system:Mine", in: s), s)
+        XCTAssertEqual(commands(decision), [["next"], ["storage", "remove-download", "Mine"]])
+        XCTAssertEqual(decision.change?.steps.first?.leaves, "system:Mine")
+        XCTAssertNil(decision.change?.steps.last?.leaves)
+        let text = C.removeConfirmation(tile("system:Mine", in: s), s, bytes: nil).message
+        XCTAssertTrue(text.contains("Wallspan moves on to the next wallpaper first."))
+    }
+
+    func testWhatIsUpCannotBeRemovedWhenWallspanCannotMoveOn() {
+        // Off, so there is no cycler to move on.
+        let off = removable(selection: selection(stored("Mine", "Sonoma")), current: "system:Mine",
+                            cycling: self.off)
+        XCTAssertEqual(C.remove(tile("system:Mine", in: off), off), .blocked(C.upNowHint))
+        // On, but nothing else in the rotation to move on to.
+        let alone = removable(selection: selection(stored("Sonoma")), current: "system:Mine")
+        XCTAssertEqual(C.remove(tile("system:Mine", in: alone), alone), .blocked(C.upNowHint))
+    }
+
+    func testADownloadInProgressOnlyOffersCancel() {
+        let list = [downloaded("Mine"), wallpaper("Later", local: false)]
+        let shown = tiles(list, offers: ["Later": offer("Later")], downloading: "Later")
+        var s = C.Situation(tiles: shown)
+        s.hasStorage = true
+        let later = shown.first { $0.name == "Later" }!
+        XCTAssertFalse(C.canRemove(later, s))
+        XCTAssertEqual(C.remove(later, s), .blocked(""))
+        let actions = C.tileActions(later, downloadBusy: true, canRemove: C.canRemove(later, s))
+        XCTAssertTrue(actions.cancel)
+        XCTAssertFalse(actions.remove)
+        // Another tile's download does not stop a removal.
+        let mine = shown.first { $0.name == "Mine" }!
+        XCTAssertTrue(C.canRemove(mine, s))
     }
 }

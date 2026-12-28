@@ -131,6 +131,8 @@ func errorCode(for error: Error) -> JSONOutput.ErrorCode {
         return .alreadyRunning
     case let e as SelectionError:
         return e.code
+    case let e as StorageError:
+        return e.code
     case is SelectionStore.Unreadable:
         return .selectionUnreadable
     case let e as DescriptorError:
@@ -280,6 +282,8 @@ struct RenderedSet {
     var renderEstimate = 0
     /// Keeps the set out of `prune` from the render until the commit, and then on screen.
     var pin: RenderPin?
+    /// Keeps `storage clear-cache` and `remove-download` out until the desktop and status are written.
+    var cacheLock: CacheLock?
 }
 
 /// Detects, checks memory and materializes the render set; safe off the main thread.
@@ -287,6 +291,7 @@ struct RenderedSet {
 func renderStep(
     image: URL, layout: PhysicalLayout, cancellation: RenderCancellation? = nil
 ) throws -> RenderedSet {
+    let cacheLock = CacheLock.shared()
     try cancellation?.check()
     var loaded: SourceImage?
     let dynamic = try DynamicWallpaper.detect(image)
@@ -320,7 +325,7 @@ func renderStep(
     }
     return RenderedSet(
         image: image, dynamic: dynamic, results: rendered, loaded: loaded,
-        renderPeak: renderPeak, renderEstimate: renderEstimate, pin: pin)
+        renderPeak: renderPeak, renderEstimate: renderEstimate, pin: pin, cacheLock: cacheLock)
 }
 
 /// Filters to `displays`, reports, and sets the wallpaper. Runs on the main thread.
@@ -406,7 +411,7 @@ func cmdInfo() throws {
 let subcommands = [
     "info", "apply", "preview", "cycle", "verify-mapping", "selftest",
     "layout", "calibrate", "config", "agent", "restore", "status", "next",
-    "pause", "resume", "version", "help", "system", "select", "folder", "show",
+    "pause", "resume", "version", "help", "system", "select", "folder", "show", "storage",
 ]
 
 func cmdVersion() {
@@ -453,6 +458,9 @@ func cmdApply() throws {
     let dryRun = args.has("dry-run")
     // Render children lead their own process groups, so a signal to this process alone must end them.
     stopSignals = RenderSignals.install([SIGTERM, SIGINT, SIGHUP]) { exit(128 + $0) }
+    // Held past the status write below, so `storage` never sees the desktop ahead of status.json.
+    let cacheLock = dryRun ? nil : CacheLock.shared()
+    defer { withExtendedLifetime(cacheLock) {} }
     let results = try applyOnce(
         image: image, layout: layout, dryRun: dryRun,
         beforeCommit: dryRun ? nil : saveOriginalIfNeeded)
@@ -597,6 +605,58 @@ func cmdShow() throws {
     print(InstanceLock.holder() != nil
           ? "the running cycler picks this up within 5s"
           : "nothing is cycling right now; `wallspan agent install` runs it in the background")
+}
+
+// MARK: - storage
+
+/// Every real input `Storage` reads, gathered here so the core never reaches for them itself.
+func storageContext() -> StorageContext {
+    let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+    return StorageContext(
+        supportDirectory: StateStore.supportDirectory,
+        appleDownloads: SystemWallpapers.appleDownloads,
+        desktopPictures: SystemWallpapers.desktopPictures,
+        wallpaperStore: appSupport.appendingPathComponent("com.apple.wallpaper/Store/Index.plist"),
+        live: {
+            let state = StateStore.load(), status = StatusStore.load()
+            return StorageLive(
+                shownKey: state.shownKey, currentImage: status.currentImage,
+                currentEntry: status.currentEntry, cacheLockPid: status.cacheLockPid,
+                cyclerPid: InstanceLock.holder().map { Int($0) },
+                screenImages: NSScreen.screens.compactMap {
+                    NSWorkspace.shared.desktopImageURL(for: $0)?.path
+                },
+                layout: try? PhysicalLayoutStore.current())
+        })
+}
+
+func cmdStorage() throws {
+    let usage = "usage: wallspan storage [--json]  |  wallspan storage clear-cache [--json]  |  "
+        + "wallspan storage remove-download <name> [--json]"
+    let context = storageContext()
+    let report: StorageReport
+    switch args.positionals.first {
+    case nil:
+        report = Storage.report(context)
+    case "clear-cache":
+        guard args.positionals.count == 1 else { fail(usage) }
+        report = try Storage.clearCache(context)
+    case "remove-download":
+        guard args.positionals.count == 2 else { fail(usage) }
+        report = try Storage.removeDownload(name: args.positionals[1], context)
+    default:
+        fail(usage)
+    }
+    if jsonMode { emit(report, as: "storage") }
+    func mb(_ bytes: Int) -> String { String(format: "%.1f MB", Double(bytes) / 1_000_000) }
+    if let removed = report.removed { print("removed \(removed.name), freed \(mb(removed.bytes))") }
+    if let freed = report.freedBytes {
+        print("cleared \(report.removedSets ?? 0) drawn wallpaper(s), freed \(mb(freed)); "
+              + "kept \(report.keptSets ?? 0)")
+    }
+    print("drawn wallpapers: \(mb(report.cache.bytes))  (\(report.cache.sets) sets, "
+          + "\(mb(report.cache.calibrationBytes)) calibration)")
+    print("downloads       : \(mb(report.downloads.bytes))  (\(report.downloads.items.count))")
 }
 
 func cmdPreview() throws {
@@ -1482,6 +1542,8 @@ final class Cycler {
     /// rather than set again, which costs about 2.4s of CPU in WallpaperAgent.
     func adoptShowing(_ url: URL, key: String?, position: String? = "1/1") -> Bool {
         guard current == nil, let key else { return false }
+        let cacheLock = CacheLock.shared(wait: CacheLock.mainThreadWait)
+        defer { withExtendedLifetime(cacheLock) {} }
         let all = Set(layout.entries.map(\.placement.uuid))
         let kind = OutputKind.of(url)
         guard !all.isEmpty,
@@ -1808,6 +1870,8 @@ final class Cycler {
         var failure: String?
         var rendered: RenderedSet?
         var wasRefused = false
+        // The lock rides on the set until status.json and state.json say what is on screen.
+        defer { withExtendedLifetime(rendered) {} }
         switch result {
         case .success(let set): rendered = set
         case .failure(let error as RefusedRender):
@@ -2149,11 +2213,14 @@ final class Cycler {
     /// Sets `img` on `displays` from files already on disk. Without them it waits for the
     /// render in flight, or starts one, and the arrival re-runs once that has landed.
     func reassert(_ img: URL, displays: Set<String>?) {
+        let cacheLock = CacheLock.shared(wait: CacheLock.mainThreadWait)
         if let claim = WallpaperApplier.claimCached(
             source: img, layout: layout, kind: OutputKind.of(img)
         ) {
             commitRendered(
-                RenderedSet(image: img, dynamic: nil, results: claim.results, loaded: nil, pin: claim.pin),
+                RenderedSet(
+                    image: img, dynamic: nil, results: claim.results, loaded: nil, pin: claim.pin,
+                    cacheLock: cacheLock),
                 layout: layout, displays: displays)
         } else if renders.isRendering {
             spaceRerun = true
@@ -2334,6 +2401,10 @@ func cmdCycle() throws {
     } catch {
         fail("\(error)")
     }
+    // Says this cycler takes the cache lock; `storage clear-cache` refuses one that does not.
+    var lockStatus = StatusStore.load()
+    lockStatus.cacheLockPid = Int(getpid())
+    StatusStore.save(lockStatus)
 
     let layout = try PhysicalLayoutStore.current()
     let c = Cycler(layout: layout, config: config, overrides: overrides)
@@ -2730,6 +2801,15 @@ func usage() {
           The images in the configured folder that `cycle` would walk, and so the
           ones `select set` accepts from it. Reads metadata only.
 
+      wallspan storage
+      wallspan storage clear-cache
+      wallspan storage remove-download <name>
+          What the drawn wallpapers and the downloaded built-ins use. clear-cache
+          deletes drawn wallpapers nothing is showing, and never a download or a
+          picture. remove-download deletes one built-in that Wallspan downloaded
+          and drops it from the list; it refuses one that is up now or the last
+          in the rotation. Both refuse while a render is running.
+
     DRIVING A RUNNING CYCLER
       wallspan status
           What is on screen, whether anything is cycling, and when the next
@@ -2817,6 +2897,7 @@ func usage() {
 let jsonCapable: Set<String> = [
     "info", "apply", "restore", "layout", "config", "agent",
     "status", "next", "pause", "resume", "version", "calibrate", "system", "select", "folder", "show",
+    "storage",
 ]
 
 if jsonMode, !jsonCapable.contains(args.subcommand) {
@@ -2860,6 +2941,7 @@ do {
     case "select":      try cmdSelect()
     case "folder":      try cmdFolder()
     case "show":        try cmdShow()
+    case "storage":     try cmdStorage()
     case "config":      try cmdConfig()
     case "agent":       try cmdAgent()
     case "restore":     try cmdRestore()

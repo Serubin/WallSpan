@@ -244,6 +244,87 @@ enum Contract {
         }
     }
 
+    /// `storage`: what the drawn wallpapers and Wallspan's downloads use, plus the outcome of
+    /// `clear-cache` or `remove-download` when that is what ran.
+    struct Storage: Decodable, Equatable {
+        struct Cache: Decodable, Equatable {
+            var bytes: Int
+            var sets: Int
+            var calibrationBytes: Int
+
+            init(bytes: Int, sets: Int = 0, calibrationBytes: Int = 0) {
+                self.bytes = bytes
+                self.sets = sets
+                self.calibrationBytes = calibrationBytes
+            }
+
+            init(from decoder: Decoder) throws {
+                let c = try decoder.container(keyedBy: AnyKey.self)
+                bytes = c.or("bytes", 0)
+                sets = c.or("sets", 0)
+                calibrationBytes = c.or("calibrationBytes", 0)
+            }
+        }
+
+        struct Item: Decodable, Equatable {
+            var name: String
+            var path: String
+            var bytes: Int
+
+            init(name: String, path: String = "", bytes: Int) {
+                self.name = name
+                self.path = path
+                self.bytes = bytes
+            }
+
+            init(from decoder: Decoder) throws {
+                let c = try decoder.container(keyedBy: AnyKey.self)
+                name = c.or("name", "")
+                path = c.or("path", "")
+                bytes = c.or("bytes", 0)
+            }
+        }
+
+        struct Downloads: Decodable, Equatable {
+            var bytes: Int
+            var items: [Item]
+
+            init(bytes: Int, items: [Item] = []) {
+                self.bytes = bytes
+                self.items = items
+            }
+
+            init(from decoder: Decoder) throws {
+                let c = try decoder.container(keyedBy: AnyKey.self)
+                bytes = c.or("bytes", 0)
+                items = c.or("items", [])
+            }
+        }
+
+        var cache: Cache
+        var downloads: Downloads
+        /// Set by `clear-cache`.
+        var freedBytes: Int?
+
+        init(cache: Cache, downloads: Downloads, freedBytes: Int? = nil) {
+            self.cache = cache
+            self.downloads = downloads
+            self.freedBytes = freedBytes
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: AnyKey.self)
+            cache = c.or("cache", Cache(bytes: 0))
+            downloads = c.or("downloads", Downloads(bytes: 0))
+            freedBytes = c.opt("freedBytes")
+        }
+
+        /// What `remove-download` would free for `name`, from the last report.
+        func downloadBytes(named name: String) -> Int? {
+            downloads.items.first { $0.name == name }?.bytes
+        }
+    }
+
     /// `select show`: the chosen list and what each entry resolves to now.
     struct Selection: Decodable, Equatable {
         struct Entry: Decodable, Equatable {

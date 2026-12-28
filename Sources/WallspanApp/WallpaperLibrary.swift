@@ -29,6 +29,29 @@ final class WallpaperLibrary: ObservableObject {
         var verifying = false
     }
 
+    /// What Settings' storage row reads.
+    enum StorageState: Equatable {
+        /// The CLI predates `storage`.
+        case unsupported
+        case loading
+        case loaded(Contract.Storage)
+        case failed(String)
+    }
+
+    /// What the last clear has to say, shown under the storage row.
+    enum StorageNote: Equatable {
+        case info(String), failure(String)
+        /// The agent predates the cache lock; restarting it is the way out.
+        case needsRestart
+    }
+
+    /// A removal waiting for the user's yes; nothing is deleted before it.
+    struct Removal: Identifiable, Equatable {
+        var id: String
+        var title: String
+        var message: String
+    }
+
     /// A download waiting for the user's yes; nothing is requested before it.
     struct Consent: Identifiable, Equatable {
         var name: String
@@ -73,6 +96,13 @@ final class WallpaperLibrary: ObservableObject {
     @Published private(set) var downloadFailures: [String: String] = [:]
     @Published private(set) var download: ActiveDownload?
     @Published var consent: Consent?
+    @Published var removal: Removal?
+
+    // MARK: - storage
+
+    @Published private(set) var storageState: StorageState = .loading
+    @Published private(set) var clearingCache = false
+    @Published private(set) var storageNote: StorageNote?
 
     // MARK: - the user's actions
 
@@ -87,6 +117,8 @@ final class WallpaperLibrary: ObservableObject {
     var onDownloadChange: (() -> Void)?
     /// Asks the controller to re-read status, so the menu follows an action.
     var onRefresh: (() -> Void)?
+    /// Asks the controller to republish Settings, which reads the storage state.
+    var onStorageChange: (() -> Void)?
     var onLookAgain: (() -> Void)?
     var upgradeCommands: () -> [String] = { [] }
 
@@ -114,6 +146,7 @@ final class WallpaperLibrary: ObservableObject {
     private var hasSelect: Bool { version?.supports("select") ?? false }
     private var hasSystem: Bool { version?.supports("system") ?? false }
     private var hasFolderList: Bool { version?.supports("folder") ?? false }
+    var hasStorage: Bool { version?.supports("storage") ?? false }
 
     /// Why the controls are off, when the CLI this app runs is too old.
     var oldCLIBanner: String? {
@@ -138,7 +171,7 @@ final class WallpaperLibrary: ObservableObject {
         WallpaperChoice.Situation(
             canShow: canShow, selection: selectionProblem == nil ? selection : nil,
             folderSet: folderPath != nil, folderImages: folderImagePaths, tiles: tiles,
-            cycling: cycling)
+            cycling: cycling, hasStorage: hasStorage, currentID: currentID)
     }
 
     var rotation: [WallpaperChoice.RotationItem] { WallpaperChoice.rotation(situation) }
@@ -161,7 +194,8 @@ final class WallpaperLibrary: ObservableObject {
     /// The tile id of what is up now.
     var currentID: String? {
         shownID ?? WallpaperChoice.currentID(
-            showing: status?.showing, currentImage: status?.currentImage, tiles: tiles)
+            showing: status?.showing, currentImage: status?.currentImage,
+            currentEntry: status?.currentEntry, tiles: tiles)
     }
 
     var current: CurrentWallpaper? {
@@ -201,6 +235,10 @@ final class WallpaperLibrary: ObservableObject {
             return
         }
         self.resolution = resolution
+        storageState = resolution == nil ? .loading : (hasStorage ? .loading : .unsupported)
+        storageNote = nil
+        onStorageChange?()
+        if resolution != nil, hasStorage { refreshStorage() }
         didLoad = false
         systemList = nil
         systemFailure = nil
@@ -255,6 +293,7 @@ final class WallpaperLibrary: ObservableObject {
         windowIsOpen = true
         notice = nil
         reload()
+        refreshStorage()
     }
 
     func windowDidClose() {
@@ -407,6 +446,40 @@ final class WallpaperLibrary: ObservableObject {
         return WallpaperChoice.tickBlock(tile, situation)
     }
 
+    // MARK: - removing a download
+
+    func canRemove(_ tile: WallpaperChoice.Tile) -> Bool { WallpaperChoice.canRemove(tile, situation) }
+
+    /// Why Remove is off for a tile that offers it; nil when it can run.
+    func removeBlock(_ tile: WallpaperChoice.Tile) -> String? {
+        WallpaperChoice.removeBlock(tile, situation)
+    }
+
+    /// Asks for the user's yes first; the file stays until `confirmRemove`.
+    func requestRemove(_ tile: WallpaperChoice.Tile) {
+        let s = situation
+        guard case .run = WallpaperChoice.remove(tile, s) else { return }
+        let bytes = loadedStorage?.downloadBytes(named: tile.name)
+        let text = WallpaperChoice.removeConfirmation(tile, s, bytes: bytes)
+        removal = Removal(id: tile.id, title: text.title, message: text.message)
+    }
+
+    func confirmRemove(_ removal: Removal) {
+        self.removal = nil
+        guard let tile = tiles.first(where: { $0.id == removal.id }) else { return }
+        // Another action began while the alert was up; `start` would drop this one silently.
+        guard !busy else {
+            notice = .failure("Another change is still running. Try removing it again in a moment.")
+            return
+        }
+        run(WallpaperChoice.remove(tile, situation))
+    }
+
+    private var loadedStorage: Contract.Storage? {
+        if case .loaded(let storage) = storageState { return storage }
+        return nil
+    }
+
     var wholeFolder: WallpaperChoice.WholeFolder { WallpaperChoice.wholeFolder(situation) }
     var wallspanBlock: String? { WallpaperChoice.wallspanBlock(situation) }
     var nextEnabled: Bool { WallpaperChoice.nextEnabled(situation) }
@@ -460,12 +533,18 @@ final class WallpaperLibrary: ObservableObject {
         shownID = change.shows ?? (leaving != nil ? next : nil)
 
         let runner = resolution.runner
+        let tiles = self.tiles
         queue.async { [weak self] in
             var failure: (index: Int, error: String)?
             for (index, step) in change.steps.enumerated() {
                 let slow = step.arguments.starts(with: ["agent", "install"])
                 do { try runner.run(step.arguments, timeout: slow ? 60 : 30) } catch {
                     failure = (index, error.localizedDescription)
+                    break
+                }
+                if let id = step.leaves,
+                   !Self.waitUntilLeft(id, runner: runner, tiles: tiles) {
+                    failure = (index, "Wallspan hasn't moved on yet.")
                     break
                 }
             }
@@ -483,6 +562,7 @@ final class WallpaperLibrary: ObservableObject {
     ) {
         busy = false
         onRefresh?()
+        let changedStorage = change.steps.contains { $0.arguments.starts(with: ["storage"]) }
         if let failure {
             let text = WallpaperChoice.report(change, failedAt: failure.index, error: failure.error)
             notice = .failure(text)
@@ -493,6 +573,7 @@ final class WallpaperLibrary: ObservableObject {
             reload()
             return
         }
+        if changedStorage { refreshStorage() }
         reload()
         if let key = change.shows {
             let name = tiles.first { $0.id == key }?.name ?? key
@@ -507,6 +588,21 @@ final class WallpaperLibrary: ObservableObject {
     // MARK: - waiting for the cycler
 
     private static let pollSeconds: TimeInterval = 7
+
+    /// Blocks the CLI queue, which the action holds anyway, until `status` no longer has `id`
+    /// up, or the poll window ends.
+    private static func waitUntilLeft(_ id: String, runner: CLIRunner, tiles: [WallpaperChoice.Tile]) -> Bool {
+        let deadline = Date().addingTimeInterval(pollSeconds)
+        while Date() < deadline {
+            Thread.sleep(forTimeInterval: 0.5)
+            if let status = try? runner.status(), WallpaperChoice.hasLeft(
+                id, showing: status.showing, currentImage: status.currentImage,
+                currentEntry: status.currentEntry, tiles: tiles) {
+                return true
+            }
+        }
+        return false
+    }
 
     /// Polls `status` for up to 7 s until the cycler reports what was shown. It holds nothing,
     /// so the user can click again at once; a newer action makes this one report nothing.
@@ -525,7 +621,8 @@ final class WallpaperLibrary: ObservableObject {
                 self.recomputeCycling()
                 let up = status.map {
                     WallpaperChoice.currentID(
-                        showing: $0.showing, currentImage: $0.currentImage, tiles: self.tiles) == key
+                        showing: $0.showing, currentImage: $0.currentImage,
+                        currentEntry: $0.currentEntry, tiles: self.tiles) == key
                 } ?? false
                 if up {
                     self.shownID = nil
@@ -552,7 +649,8 @@ final class WallpaperLibrary: ObservableObject {
                 if let status { self.status = status }
                 let left = status.map {
                     WallpaperChoice.hasLeft(
-                        id, showing: $0.showing, currentImage: $0.currentImage, tiles: self.tiles)
+                        id, showing: $0.showing, currentImage: $0.currentImage,
+                        currentEntry: $0.currentEntry, tiles: self.tiles)
                 } ?? false
                 if left {
                     self.shownID = nil
@@ -619,6 +717,96 @@ final class WallpaperLibrary: ObservableObject {
         reload()
     }
 
+    // MARK: - cache storage
+
+    /// Reads the sizes, for the storage row and for the confirmation that names what a
+    /// removal frees. A failed read keeps the last good figures on screen.
+    func refreshStorage() {
+        guard let resolution else { return }
+        guard hasStorage else {
+            storageState = .unsupported
+            onStorageChange?()
+            return
+        }
+        if case .loaded = storageState {} else { storageState = .loading }
+        let runner = resolution.runner
+        queue.async { [weak self] in
+            let result = Result { try runner.storage() }
+            DispatchQueue.main.async {
+                guard let self, runner.binary == self.resolution?.url else { return }
+                switch result {
+                case .success(let storage): self.storageState = .loaded(storage)
+                case .failure(let error):
+                    if case .loaded = self.storageState {} else {
+                        self.storageState = .failed(error.localizedDescription)
+                    }
+                }
+                self.onStorageChange?()
+            }
+        }
+    }
+
+    /// Deletes drawn wallpapers nothing shows. Never a download, a picture or a setting.
+    func clearCache() {
+        guard let resolution, hasStorage, !clearingCache else { return }
+        clearingCache = true
+        storageNote = nil
+        onStorageChange?()
+        let runner = resolution.runner
+        queue.async { [weak self] in
+            let result = Result { try runner.clearCache() }
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.clearingCache = false
+                // A different wallspan may be in charge now; its own read replaces this one.
+                guard runner.binary == self.resolution?.url else {
+                    self.refreshStorage()
+                    return
+                }
+                switch result {
+                case .success(let storage):
+                    self.storageState = .loaded(storage)
+                    let freed = storage.freedBytes ?? 0
+                    self.storageNote = .info(
+                        freed > 0 ? "Freed \(SettingsModel.sizeText(freed))." : "Nothing to clear.")
+                case .failure(let error):
+                    self.storageNote = Self.storageNote(
+                        for: error, agentLoaded: self.cycling.agentLoaded)
+                }
+                self.onStorageChange?()
+            }
+        }
+    }
+
+    static func storageNote(for error: Error, agentLoaded: Bool = true) -> StorageNote {
+        switch (error as? Contract.Failure)?.code {
+        case "cycler_outdated":
+            // A `wallspan cycle` in a terminal is not ours to restart.
+            return agentLoaded
+                ? .needsRestart
+                : .failure("A wallspan cycle running in a terminal predates the cache lock. "
+                           + "Stop it there, then clear the cache.")
+        case "cache_busy": return .failure("Wallspan is drawing a wallpaper. Try again in a moment.")
+        case "wallpaper_store_unreadable":
+            return .failure("Couldn't tell which wallpapers are in use, so nothing was cleared.")
+        default: return .failure(error.localizedDescription)
+        }
+    }
+
+    /// Restarts the agent so it takes the cache lock; the user then clears again.
+    func restartWallspan() {
+        guard resolution != nil, !busy else { return }
+        let binary = cycling.agentOnNewerBinary && cycling.agentProgramExists
+            ? (cycling.agentProgram ?? cycling.resolvedBinary) : cycling.resolvedBinary
+        storageNote = nil
+        start(WallpaperChoice.Change(
+            steps: [WallpaperChoice.Step(
+                arguments: ["agent", "install", "--binary", binary], does: "restart Wallspan",
+                done: nil)],
+            shows: nil, rotationEdit: nil))
+        onStorageChange?()
+    }
+
     // MARK: - downloading
 
     func requestDownload(_ name: String) {
@@ -676,6 +864,7 @@ final class WallpaperLibrary: ObservableObject {
             }
             offers[name] = nil
             reload()
+            refreshStorage()
         case .failure(let failure) where failure.isCancel:
             break
         case .failure(let failure):
