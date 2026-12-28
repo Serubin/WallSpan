@@ -231,19 +231,36 @@ public enum WallpaperApplier {
         write: (URL) throws -> [ApplyResult]
     ) throws -> (results: [ApplyResult], pin: RenderPin) {
         try StateStore.ensureDirectories()
-        let key = renderKey(source: source, layout: layout, kind: kind)
-        let dir = StateStore.renderDirectory.appendingPathComponent(key, isDirectory: true)
-        let fm = FileManager.default
-        // Created and pinned in one critical section, so a prune cannot see the new set unpinned.
-        let pin = try pinLock.withLock {
-            try fm.createDirectory(at: dir, withIntermediateDirectories: true)
-            pins[pinKey(dir), default: 0] += 1
-            return RenderPin(adopting: pinKey(dir))
-        }
+        return try materialize(
+            source: source, layout: layout, kind: kind,
+            renderDirectory: StateStore.renderDirectory, limit: cacheLimit,
+            pruneContext: pruneContext(layout: layout), write: write)
+    }
 
+    /// `materialize` against an explicit folder, so a test can drive it in a temp directory.
+    static func materialize(
+        source: URL, layout: PhysicalLayout, kind: OutputKind,
+        renderDirectory: URL, limit: Int, pruneContext: PruneContext,
+        write: (URL) throws -> [ApplyResult]
+    ) throws -> (results: [ApplyResult], pin: RenderPin) {
+        let key = renderKey(source: source, layout: layout, kind: kind)
+        let dir = renderDirectory.appendingPathComponent(key, isDirectory: true)
+        let fm = FileManager.default
         let expected = layout.entries.map { screenFile(in: dir, uuid: $0.placement.uuid, kind: kind) }
-        if expected.allSatisfy({ fm.fileExists(atPath: $0.path) }) {
-            touch(dir)
+
+        // Create, pin, check and touch in one claim-lock section, so another process's prune
+        // sees the set recent or absent. It ends before the render and the prune.
+        let (pin, isHit) = try withClaimLock(renderDirectory: renderDirectory) {
+            try pinLock.withLock {
+                try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+                pins[pinKey(dir), default: 0] += 1
+                let pin = RenderPin(adopting: pinKey(dir))
+                let hit = expected.allSatisfy { fm.fileExists(atPath: $0.path) }
+                touch(dir)
+                return (pin, hit)
+            }
+        }
+        if isHit {
             let hit = zip(layout.entries.map(\.display), expected).map {
                 ApplyResult(display: $0, url: $1, cached: true)
             }
@@ -260,7 +277,7 @@ public enum WallpaperApplier {
         }
 
         touch(dir)
-        prune()
+        prune(limit: limit, renderDirectory: renderDirectory, context: pruneContext)
         return (results, pin)
     }
 
@@ -291,17 +308,19 @@ public enum WallpaperApplier {
         let files = layout.entries.map { screenFile(in: dir, uuid: $0.placement.uuid, kind: kind) }
         guard !files.isEmpty else { return nil }
         let key = pinKey(dir)
-        return pinLock.withLock {
-            pins[key, default: 0] += 1
-            guard files.allSatisfy({ FileManager.default.fileExists(atPath: $0.path) }) else {
-                unpinLocked(key)
-                return nil
+        return withClaimLock(renderDirectory: renderDirectory) {
+            pinLock.withLock {
+                pins[key, default: 0] += 1
+                guard files.allSatisfy({ FileManager.default.fileExists(atPath: $0.path) }) else {
+                    unpinLocked(key)
+                    return nil
+                }
+                touch(dir)
+                let results = zip(layout.entries.map(\.display), files).map {
+                    ApplyResult(display: $0, url: $1, cached: true)
+                }
+                return (results, RenderPin(adopting: key))
             }
-            touch(dir)
-            let results = zip(layout.entries.map(\.display), files).map {
-                ApplyResult(display: $0, url: $1, cached: true)
-            }
-            return (results, RenderPin(adopting: key))
         }
     }
 
@@ -367,25 +386,106 @@ public enum WallpaperApplier {
         pinLock.withLock { unpinLocked(key) }
     }
 
-    /// Evicts the least recently used unpinned sets until `limit` remain, if it can. Holds
-    /// `pinLock` from listing to deletion, so a pin cannot land between the two.
-    static func prune(limit: Int = cacheLimit, renderDirectory: URL = StateStore.renderDirectory) {
+    /// What `prune` needs to know about the rest of the machine; main.swift supplies it once.
+    public struct PruneSources {
+        /// macOS's `Index.plist`, which names the image of every display and Space.
+        public var wallpaperStore: URL
+        /// The cycler's `status.currentImage`.
+        public var currentImage: () -> String?
+        public var log: (String) -> Void
+
+        public init(
+            wallpaperStore: URL, currentImage: @escaping () -> String?,
+            log: @escaping (String) -> Void
+        ) {
+            self.wallpaperStore = wallpaperStore
+            self.currentImage = currentImage
+            self.log = log
+        }
+    }
+
+    /// Unset, `prune` treats the wallpaper store as unreadable and never looks at this Mac's.
+    public static var pruneSources: PruneSources?
+
+    struct PruneContext {
+        /// Nil is the same as an unreadable store.
+        var wallpaperStore: URL?
+        var currentImage: String?
+        var layout: PhysicalLayout?
+        var now = Date()
+        var recentWindow: TimeInterval = 600
+        var log: (String) -> Void = { _ in }
+    }
+
+    private static func pruneContext(layout: PhysicalLayout) -> PruneContext {
+        guard let sources = pruneSources else { return PruneContext(layout: layout) }
+        return PruneContext(
+            wallpaperStore: sources.wallpaperStore, currentImage: sources.currentImage(),
+            layout: layout, log: sources.log)
+    }
+
+    /// Orders a claim against a prune in another process; always beside the render folder.
+    private static func claimLockURL(_ renderDirectory: URL) -> URL {
+        renderDirectory.deletingLastPathComponent().appendingPathComponent(".render-claim.lock")
+    }
+
+    /// Runs `body` holding the claim lock shared. After a timeout it runs unlocked, as
+    /// `CacheLock.shared` callers do. Never nest it, and never call `prune` inside it.
+    private static func withClaimLock<T>(renderDirectory: URL, _ body: () throws -> T) rethrows -> T {
+        let lock = CacheLock.shared(at: claimLockURL(renderDirectory), wait: 1)
+        defer { withExtendedLifetime(lock) {} }
+        return try body()
+    }
+
+    /// Evicts the least recently used sets nothing needs until `limit` remain, if it can. A
+    /// set is needed when it is pinned, recent, what `currentImage` renders to, or named in
+    /// the wallpaper store. With no readable store it only trims past `4 * limit`.
+    /// Only render-key folders count; it never follows a link.
+    static func prune(limit: Int = cacheLimit, renderDirectory: URL, context: PruneContext) {
+        // Exclusive against every claim in any process; busy means a claim is in flight.
+        guard let claimLock = CacheLock.exclusive(at: claimLockURL(renderDirectory), wait: 0.2) else {
+            return
+        }
+        defer { withExtendedLifetime(claimLock) {} }
+
         let fm = FileManager.default
+        let names = ((try? fm.contentsOfDirectory(atPath: renderDirectory.path)) ?? [])
+            .filter(Storage.isRenderKey)
+        guard names.count > limit else { return }
+
+        let scan = context.wallpaperStore.flatMap { WallpaperStoreScan(contentsOf: $0) }
+        let cap = scan == nil ? 4 * limit : limit
+        guard names.count > cap else { return }
+        let retention = CacheRetention(
+            scan: scan, currentImage: context.currentImage, layout: context.layout,
+            now: context.now, recentWindow: context.recentWindow)
+
+        func modified(_ url: URL) -> Date? {
+            (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
+        }
+
         pinLock.withLock {
-            guard let dirs = try? fm.contentsOfDirectory(
-                at: renderDirectory,
-                includingPropertiesForKeys: [.contentModificationDateKey],
-                options: [.skipsHiddenFiles]
-            ), dirs.count > limit else { return }
-
-            let oldestFirst = dirs.map { url -> (URL, Date) in
-                let mtime = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?
-                    .contentModificationDate ?? .distantPast
-                return (url, mtime)
-            }.sorted { $0.1 < $1.1 }
-
-            let victims = oldestFirst.filter { pins[pinKey($0.0)] == nil }.prefix(dirs.count - limit)
-            for (url, _) in victims { try? fm.removeItem(at: url) }
+            let sets = names.map { renderDirectory.appendingPathComponent($0, isDirectory: true) }
+                .filter { Storage.isRealDirectory($0.path) }
+            let oldestFirst = sets.map { ($0, modified($0)) }
+                .sorted { ($0.1 ?? .distantFuture) < ($1.1 ?? .distantFuture) }
+            let victims = oldestFirst
+                .filter {
+                    pins[pinKey($0.0)] == nil
+                        && !retention.keeps(setName: $0.0.lastPathComponent, mtime: $0.1)
+                }
+                .prefix(max(0, sets.count - cap))
+            if scan == nil, !victims.isEmpty {
+                context.log("wallpaper store unreadable; pruning only past \(cap) sets")
+            }
+            for (url, _) in victims {
+                // Looked at again at the last moment: a set touched since the listing, or a
+                // link swapped in for it, stays.
+                guard Storage.isRealDirectory(url.path),
+                      !retention.keeps(setName: url.lastPathComponent, mtime: modified(url))
+                else { continue }
+                try? fm.removeItem(at: url)
+            }
         }
     }
 

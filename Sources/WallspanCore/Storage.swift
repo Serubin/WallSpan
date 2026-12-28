@@ -205,16 +205,15 @@ public enum Storage {
                 "could not read macOS's wallpaper store, so it is unknown which drawn wallpapers are in use")
         }
 
-        let protected = protectedByCurrentImage(live)
+        let retention = CacheRetention(
+            scan: scan, currentImage: live.currentImage, layout: live.layout,
+            screenImages: live.screenImages, now: c.now, recentWindow: c.recentWindow)
         let sets = renderSets(in: URL(fileURLWithPath: rendered, isDirectory: true))
         var freed = 0, removed = 0
         for set in sets {
-            let name = set.lastPathComponent
             let touched = (try? set.resourceValues(forKeys: [.contentModificationDateKey]))?
-                .contentModificationDate ?? .distantFuture
-            let isRecent = c.now.timeIntervalSince(touched) < c.recentWindow
-            if isRecent || protected.contains(name) || scan.references(name)
-                || live.screenImages.contains(where: { $0.contains(name) }) { continue }
+                .contentModificationDate
+            if retention.keeps(setName: set.lastPathComponent, mtime: touched) { continue }
             // Looked at again at the last moment: a swap to a link must not be followed.
             guard isRealDirectory(set.path) else { continue }
             let bytes = treeSize(set.path, followingRoot: false)
@@ -229,15 +228,6 @@ public enum Storage {
         result.removedSets = removed
         result.keptSets = result.cache.sets
         return result
-    }
-
-    /// The sets the cycler's current image renders to, as either output kind.
-    private static func protectedByCurrentImage(_ live: StorageLive) -> Set<String> {
-        guard let image = live.currentImage, let layout = live.layout else { return [] }
-        let source = URL(fileURLWithPath: image)
-        return Set([OutputKind.png, .heic].map {
-            WallpaperApplier.renderKey(source: source, layout: layout, kind: $0)
-        })
     }
 
     /// Direct children of `directory` that are real folders named like a render key.
@@ -334,7 +324,7 @@ public enum Storage {
     }
 
     /// A directory that is not a link, by `lstat`.
-    private static func isRealDirectory(_ path: String) -> Bool {
+    static func isRealDirectory(_ path: String) -> Bool {
         var st = stat()
         return lstat(path, &st) == 0 && st.st_mode & S_IFMT == S_IFDIR
     }
