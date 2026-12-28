@@ -184,7 +184,7 @@ private final class OverlayView: NSView {
 
     private func drawLabel(_ scene: Scene) {
         var text = scene.display.name
-        if scene.isAnchor { text += " — reference, held still" }
+        if scene.isAnchor, scene.canCalibrate { text += ", held still" }
         let attributes: [NSAttributedString.Key: Any] = [
             .font: NSFont.systemFont(ofSize: 13, weight: .semibold),
             .foregroundColor: NSColor.white,
@@ -194,7 +194,7 @@ private final class OverlayView: NSView {
         let pill = NSRect(x: 20, y: bounds.maxY - menuBarInset - 20 - size.height - 8,
                           width: size.width + 20, height: size.height + 8)
         let fill = scene.isSelected ? NSColor.controlAccentColor
-                                    : NSColor.black.withAlphaComponent(0.55)
+                                    : NSColor.black.withAlphaComponent(0.75)
         fill.setFill()
         NSBezierPath(roundedRect: pill, xRadius: pill.height / 2, yRadius: pill.height / 2).fill()
         label.draw(at: NSPoint(x: pill.minX + 10, y: pill.minY + 4))

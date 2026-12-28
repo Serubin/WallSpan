@@ -579,7 +579,7 @@ final class StatusItemController: NSObject, NSMenuDelegate {
             }
             return
         }
-        calibration.show(runner: runner)
+        calibration.show(runner: runner, library: library)
     }
 
     func prepareForTermination() {

@@ -862,16 +862,18 @@ enum WallpaperChoice {
         var panels: [CGRect]
         /// Where the wallpaper is drawn, clipped to each panel.
         var union: CGRect
+        /// The display each panel draws, in `panels` order. Nil for the placeholder.
+        var ids: [String?] = []
     }
 
     /// The displays as they sit in the room, scaled to fit `size`. One rectangle when the
     /// layout has no usable display.
     static func stage(_ displays: [Contract.Display], fitting size: CGSize) -> Stage {
         let usable = displays.filter { $0.widthMM > 0 && $0.heightMM > 0 }
-        guard size.width > 0, size.height > 0 else { return Stage(panels: [], union: .zero) }
+        guard size.width > 0, size.height > 0 else { return Stage(panels: [], union: .zero, ids: []) }
         guard !usable.isEmpty else {
             let box = fit(CGSize(width: 16, height: 10), in: size)
-            return Stage(panels: [box], union: box)
+            return Stage(panels: [box], union: box, ids: [nil])
         }
         let minX = usable.map(\.originX).min()!
         let maxX = usable.map { $0.originX + $0.widthMM }.max()!
@@ -887,7 +889,8 @@ enum WallpaperChoice {
                    width: d.widthMM * scale, height: d.heightMM * scale)
         }
         return Stage(panels: panels,
-                     union: CGRect(x: inset.x, y: inset.y, width: width * scale, height: height * scale))
+                     union: CGRect(x: inset.x, y: inset.y, width: width * scale, height: height * scale),
+                     ids: usable.map(\.uuid))
     }
 
     private static func fit(_ ratio: CGSize, in size: CGSize) -> CGRect {

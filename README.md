@@ -149,12 +149,17 @@ spanned image breaks across each seam. wallspan models each panel in millimetres
 part of the image behind a bezel is hidden, not squeezed into view.
 
 **Calibrate…** in Settings draws a test pattern over every screen without touching your
-wallpaper. Line up the long diagonals across each bezel:
+wallpaper. The window shows your displays to scale with the current wallpaper; click one to
+select it. Line up the long diagonals across each bezel:
 
-- **Position** - arrow keys, or drag a screen. Diagonals stepping **down-right** across a
-  seam mean the gap is too small, **up-right** too large. Your main display stays put.
-- **Scale** - **Panel scale**, or **⌥↑ / ⌥↓**. Use it when circles break across a seam but
-  the diagonals line up.
+- **Position** - arrow keys, the arrow pad, or drag a screen, by the **Move by** step.
+  Diagonals stepping **down-right** across a seam mean the gap is too small, **up-right**
+  too large. Your main display stays put.
+- **Size** - **Slightly smaller** and **Slightly larger**, the PPI field, or **⌥↑ / ⌥↓**.
+  Use it when circles break across a seam but the diagonals line up.
+
+With one display there is no seam to line up, so the window shows only **Size**, to correct
+a wrong panel size before you attach a second display.
 
 **Align in System Settings…** then lines up the macOS display arrangement vertically to
 match, which decides where the cursor crosses between screens. It shows the change first.
@@ -169,7 +174,7 @@ reported diagonal, which EDID rounding barely moves, and forces square pixels. T
 removes the non-square error without asking.
 
 A size wrong by the same proportion on both axes looks consistent, so only your eye can
-catch it - that's what Panel scale is for. A ⚠︎ beside a display in Settings means a stored
+catch it - that's what Size is for. A ⚠︎ beside a display in Settings means a stored
 size still implies non-square pixels. Set both axes with `wallspan layout size`.
 
 ## The command line

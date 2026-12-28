@@ -743,6 +743,15 @@ final class WallpaperChoiceTests: XCTestCase {
         XCTAssertEqual(none.union, none.panels[0])
         // A display with no size cannot be drawn.
         check(C.stage([try display(0, 0, 0, 0)], fitting: box), count: 1)
+
+        // Each panel names its display, skipping one with no size; the placeholder has none.
+        let named = C.stage(
+            [try display(0, 0, 500, 300), try display(600, 0, 0, 0), try display(700, 0, 500, 300)],
+            fitting: box)
+        XCTAssertEqual(named.ids, ["d0.00.0", "d700.00.0"])
+        XCTAssertEqual(named.ids.count, named.panels.count)
+        XCTAssertEqual(C.stage([], fitting: box).ids, [nil])
+        XCTAssertEqual(C.stage([try display(0, 0, 0, 0)], fitting: box).ids, [nil])
     }
 
     // MARK: - switches and the rest of the window
