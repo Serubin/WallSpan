@@ -469,7 +469,7 @@ private struct ContentBottom: PreferenceKey {
     static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = nextValue() }
 }
 
-private extension View {
+extension View {
     func noticeStyle() -> some View {
         frame(maxWidth: .infinity, alignment: .leading)
             .padding(10)

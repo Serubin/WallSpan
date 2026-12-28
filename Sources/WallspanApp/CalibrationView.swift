@@ -8,38 +8,38 @@ import SwiftUI
 /// behind it, so this must not become the thing being looked at.
 struct CalibrationView: View {
     @ObservedObject var model: CalibrationModel
+    /// Read only, for the wallpaper drawn in the band.
+    @ObservedObject var library: WallpaperLibrary
     var onDone: () -> Void
 
     @FocusState private var keyboardFocused: Bool
 
     private static let steps: [Double] = [1, 2, 5, 10, 20, 50]
+    private static let hairline = Color(nsColor: .separatorColor)
+
+    private var mode: CalibrationText.Mode {
+        CalibrationText.mode(layout: model.layout, failure: model.failure)
+    }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            if let failure = model.failure {
-                Label(failure, systemImage: "exclamationmark.triangle.fill")
-                    .font(.callout)
-                    .foregroundStyle(.orange)
-                    .fixedSize(horizontal: false, vertical: true)
+        let mode = mode
+        VStack(spacing: 0) {
+            band(mode)
+            banners(mode)
+            VStack(alignment: .leading, spacing: 12) {
+                if mode == .single || mode == .several { card(mode) }
+                if mode == .several {
+                    Text("You can also drag a screen, or use the arrow keys. "
+                         + "Hold Option with up or down to change the size.")
+                        .font(.system(size: 12)).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                footer(mode)
             }
-
-            PanelDiagram(displays: model.displays, selected: model.selected?.uuid)
-                .frame(height: 110)
-                .accessibilityLabel("Physical arrangement of your displays")
-
-            if model.canCalibrate {
-                controls
-                gaps
-            } else {
-                singleDisplayNotice
-                sizeFields
-            }
-
-            Divider()
-            footer
+            .padding(.horizontal, 20).padding(.vertical, 16)
         }
-        .padding(18)
-        .frame(width: 460)
+        .frame(width: 560)
+        .background(Color(nsColor: .windowBackgroundColor))
         // The window is driven by the arrow keys, so it has to hold focus without the user
         // clicking into a field first.
         .focusable()
@@ -63,147 +63,210 @@ struct CalibrationView: View {
         return .handled
     }
 
-    // MARK: - pieces
+    // MARK: - band
 
-    private var controls: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Picker("Display", selection: displaySelection) {
-                    ForEach(model.displays) { Text($0.name).tag($0.uuid) }
+    private func band(_ mode: CalibrationText.Mode) -> some View {
+        DarkBand(title: "Calibrate Displays", leadingInset: 32, spacing: 16, bottomPadding: 18) {
+            HStack(alignment: .center, spacing: 24) {
+                StageView(
+                    current: library.current, layout: model.layout,
+                    selected: mode == .loading ? nil : model.selected?.uuid,
+                    onSelect: mode == .several ? { model.selectedUUID = $0 } : nil)
+                    .frame(width: mode == .several ? 306 : 160, height: 96)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(bandName(mode))
+                        .font(.system(size: 17, weight: .semibold)).lineLimit(1)
+                    if let display = model.selected, mode == .several {
+                        Text(CalibrationText.role(for: display.uuid, anchor: model.anchorUUID))
+                            .foregroundStyle(Color(white: 0.8))
+                    }
+                    if let display = model.selected, mode == .single || mode == .several {
+                        Text(CalibrationText.sizeLine(for: display))
+                            .font(.system(size: 12)).foregroundStyle(Color(white: 0.8))
+                            .padding(.top, 4)
+                    }
                 }
-                .frame(maxWidth: 240)
-
-                Spacer()
-
-                Picker("Step", selection: $model.stepPx) {
-                    ForEach(Self.steps, id: \.self) { Text("\(Int($0)) px").tag($0) }
-                }
-                .frame(width: 120)
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
-
-            HStack(spacing: 12) {
-                arrowPad
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("Arrow keys, or dragging a screen, move the picture on it. "
-                         + "Click a screen to select it.")
-                        .font(.callout)
-                        .fixedSize(horizontal: false, vertical: true)
-                    Text("Diagonals breaking across the bezel mean the position is off. "
-                         + "Circles breaking while the diagonals line up mean the scale is — "
-                         + "use Panel scale below or ⌥↑ / ⌥↓, no nudge can fix it.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-            }
-
-            sizeFields
+            .padding(.horizontal, 3)
         }
     }
 
-    private var displaySelection: Binding<String> {
-        Binding(
-            get: { model.selected?.uuid ?? "" },
-            set: { model.selectedUUID = $0 }
-        )
+    private func bandName(_ mode: CalibrationText.Mode) -> String {
+        switch mode {
+        case .loading: return "Reading displays…"
+        case .unreadable: return "Displays unavailable"
+        case .noDisplays: return "No displays"
+        case .single, .several: return model.selected?.name ?? ""
+        }
+    }
+
+    /// Inset to line up with the body below, which sits 20 pt in.
+    @ViewBuilder
+    private func banners(_ mode: CalibrationText.Mode) -> some View {
+        if mode == .single {
+            Text("Only one display is connected. Connect another to line up the picture between them.")
+                .padding(.horizontal, 10).noticeStyle()
+        }
+        if mode == .noDisplays {
+            Text("wallspan reported no displays.").padding(.horizontal, 10).noticeStyle()
+        }
+        if let failure = model.failure {
+            Label(failure, systemImage: "exclamationmark.triangle.fill")
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.horizontal, 10).noticeStyle()
+        }
+    }
+
+    // MARK: - rows
+
+    private func card(_ mode: CalibrationText.Mode) -> some View {
+        VStack(spacing: 0) {
+            if mode == .several {
+                positionRow
+                Divider()
+            }
+            sizeRow(single: mode == .single)
+            if mode == .several {
+                gaps
+            }
+        }
+        .background(RoundedRectangle(cornerRadius: 10).fill(Color(nsColor: .controlBackgroundColor)))
+        .overlay(RoundedRectangle(cornerRadius: 10).stroke(Self.hairline, lineWidth: 1))
+        .clipShape(RoundedRectangle(cornerRadius: 10))
+    }
+
+    private func row<Trailing: View>(
+        _ icon: CalibrationIcon, _ title: String, _ hint: String,
+        @ViewBuilder trailing: () -> Trailing
+    ) -> some View {
+        HStack(spacing: 14) {
+            icon.frame(width: 44, height: 44).accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(title).font(.system(size: 13, weight: .semibold))
+                Text(hint).font(.system(size: 12)).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            trailing()
+        }
+        .padding(.horizontal, 16).padding(.vertical, 14)
+    }
+
+    private var positionRow: some View {
+        row(.position, "Position", "Slanted lines break at the gap? Move the picture until they meet.") {
+            HStack(spacing: 10) {
+                arrowPad
+                Picker("Move by", selection: $model.stepPx) {
+                    ForEach(Self.steps, id: \.self) { Text("\(Int($0)) px").tag($0) }
+                }
+                .labelsHidden()
+                .accessibilityLabel("Move by")
+                .frame(width: 74)
+            }
+        }
     }
 
     private var arrowPad: some View {
         Grid(horizontalSpacing: 3, verticalSpacing: 3) {
             GridRow {
-                Color.clear.frame(width: 28, height: 24)
-                arrow("chevron.up") { model.nudge(dx: 0, dy: model.stepPx) }
-                Color.clear.frame(width: 28, height: 24)
+                Color.clear.frame(width: 30, height: 28)
+                padButton("chevron.up", "Move up") { model.nudge(dx: 0, dy: model.stepPx) }
+                Color.clear.frame(width: 30, height: 28)
             }
             GridRow {
-                arrow("chevron.left") { model.nudge(dx: -model.stepPx, dy: 0) }
-                arrow("chevron.down") { model.nudge(dx: 0, dy: -model.stepPx) }
-                arrow("chevron.right") { model.nudge(dx: model.stepPx, dy: 0) }
+                padButton("chevron.left", "Move left") { model.nudge(dx: -model.stepPx, dy: 0) }
+                padButton("chevron.down", "Move down") { model.nudge(dx: 0, dy: -model.stepPx) }
+                padButton("chevron.right", "Move right") { model.nudge(dx: model.stepPx, dy: 0) }
             }
         }
     }
 
-    private func arrow(_ symbol: String, _ action: @escaping () -> Void) -> some View {
+    private func padButton(_ symbol: String, _ label: String, _ action: @escaping () -> Void)
+        -> some View
+    {
         Button(action: action) {
-            Image(systemName: symbol).frame(width: 28, height: 24)
+            Image(systemName: symbol).font(.system(size: 11, weight: .semibold))
+                .frame(width: 30, height: 28)
         }
         .buttonStyle(.bordered)
+        .accessibilityLabel(label)
     }
 
-    private var sizeFields: some View {
-        Group {
-            if let display = model.selected {
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack(spacing: 8) {
-                        Text("Panel scale").frame(width: 78, alignment: .leading)
-                        Button("−") { model.scaleBy(percent: -0.1) }
-                            .help("0.1% smaller (⌥↓)")
+    @ViewBuilder
+    private func sizeRow(single: Bool) -> some View {
+        if let display = model.selected {
+            let hint = single
+                ? "Correct it now if it’s wrong. It’s used once you connect a second display."
+                : "Lines meet but the circles don’t? Change the size."
+            VStack(alignment: .leading, spacing: 0) {
+                row(.size, "Size", hint) {
+                    HStack(spacing: 6) {
+                        Button { model.scaleBy(percent: -0.1) } label: {
+                            Image(systemName: "minus").font(.system(size: 11, weight: .semibold))
+                                .frame(width: 30, height: 28)
+                        }
+                        .buttonStyle(.bordered)
+                        .accessibilityLabel("Slightly smaller")
+                        .help("0.1% smaller (⌥↓)")
                         PPIField(value: display.ppi) { model.setPPI($0) }
-                        Button("+") { model.scaleBy(percent: 0.1) }
-                            .help("0.1% larger (⌥↑)")
-                        Text("PPI").font(.caption).foregroundStyle(.secondary)
-                        Text(String(format: "%.1f × %.1f mm", display.widthMM, display.heightMM))
-                            .font(.caption.monospacedDigit())
-                            .foregroundStyle(.secondary)
+                        Button { model.scaleBy(percent: 0.1) } label: {
+                            Image(systemName: "plus").font(.system(size: 11, weight: .semibold))
+                                .frame(width: 30, height: 28)
+                        }
+                        .buttonStyle(.bordered)
+                        .accessibilityLabel("Slightly larger")
+                        .help("0.1% larger (⌥↑)")
+                        Text("PPI").font(.system(size: 12)).foregroundStyle(.secondary)
                     }
-                    if display.sizeWasCorrected, display.reportedSizeMM.count > 1 {
-                        Text(String(format: "Panel reports %.1f × %.1f mm; corrected to square"
-                                    + " pixels.", display.reportedSizeMM[0],
-                                    display.reportedSizeMM[1]))
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    if display.densitySuspect {
-                        Text("Still non-square — set the real size with `layout size`.")
-                            .font(.caption)
-                            .foregroundStyle(.orange)
-                    }
+                }
+                if display.sizeWasCorrected, display.reportedSizeMM.count > 1 {
+                    Text(String(format: "Panel reports %.1f × %.1f mm; corrected to square"
+                                + " pixels.", display.reportedSizeMM[0], display.reportedSizeMM[1]))
+                        .font(.caption).foregroundStyle(.secondary)
+                        .padding(.horizontal, 16).padding(.bottom, 10)
+                }
+                if display.densitySuspect {
+                    Text("Still non-square — set the real size with `layout size`.")
+                        .font(.caption).foregroundStyle(.orange)
+                        .padding(.horizontal, 16).padding(.bottom, 10)
                 }
             }
         }
     }
 
     private var gaps: some View {
-        VStack(alignment: .leading, spacing: 3) {
-            ForEach(model.layout?.gaps ?? []) { gap in
-                HStack {
-                    Text("\(gap.left)  |  \(gap.right)")
-                        .font(.callout)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                    Spacer()
+        let list = model.layout?.gaps ?? []
+        return VStack(spacing: 0) {
+            ForEach(list) { gap in
+                Divider()
+                HStack(spacing: 12) {
+                    Text(CalibrationText.gapTitle(gap, count: list.count))
+                        .lineLimit(1).truncationMode(.middle)
+                    Spacer(minLength: 8)
                     Text(model.gapDescription(gap))
-                        .font(.callout.monospacedDigit())
-                        .foregroundStyle(gap.gapMM < 0.05 ? .secondary : .primary)
+                        .monospacedDigit().foregroundStyle(.secondary)
                 }
+                .padding(.horizontal, 16).padding(.vertical, 12)
             }
             if model.layout?.calibrated == false {
                 Text("Not measured yet — panels are treated as edge to edge.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .font(.caption).foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 16).padding(.bottom, 10)
             }
         }
     }
 
-    private var singleDisplayNotice: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text("Calibration needs two or more displays.")
-                .font(.callout.weight(.medium))
-            Text("Bezel calibration measures the gap between panels, so there is nothing to "
-                 + "adjust with one. Correcting a wrong panel size below is still worth doing "
-                 + "— it matters as soon as you attach a second display.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-        }
-    }
+    // MARK: - footer
 
-    private var footer: some View {
-        HStack {
-            Button("Reset", action: model.reset)
-                .disabled(model.busy)
-                .help("Back to edge-to-edge, seeded from what each display reports.")
-
+    private func footer(_ mode: CalibrationText.Mode) -> some View {
+        HStack(spacing: 8) {
+            if mode == .single || mode == .several {
+                Button("Reset", action: model.reset)
+                    .disabled(model.busy)
+                    .help("Back to edge-to-edge, seeded from what each display reports.")
+            }
             if model.busy {
                 ProgressView().controlSize(.small)
                 Text("Working…")
@@ -213,7 +276,10 @@ struct CalibrationView: View {
 
             Spacer()
 
-            if model.canCalibrate {
+            if mode == .unreadable || mode == .noDisplays {
+                Button("Try Again", action: model.refresh).disabled(model.busy)
+            }
+            if mode == .several {
                 Button("Align in System Settings…", action: confirmArrange)
                     .disabled(model.busy)
                     .help("Push the calibrated vertical offsets into the macOS display "
@@ -302,12 +368,6 @@ struct CalibrationView: View {
         alert.beginSheetModal(for: controls, completionHandler: done)
     }
 
-    private func format(_ mm: Double) -> String {
-        // Trailing zeros on a step of "1 mm" read as false precision; a gap of 14.25 needs
-        // the decimals. Two places, trimmed.
-        String(format: "%.2f", mm)
-            .replacingOccurrences(of: #"\.?0+$"#, with: "", options: .regularExpression)
-    }
 }
 
 /// Commits on Return or focus loss, never per keystroke — each commit is a CLI call.
@@ -320,8 +380,9 @@ private struct PPIField: View {
 
     var body: some View {
         TextField("", text: $text)
-            .frame(width: 64)
+            .frame(width: 66)
             .multilineTextAlignment(.trailing)
+            .accessibilityLabel("Pixels per inch")
             .focused($focused)
             .onSubmit(send)
             .onChange(of: focused) { _, isFocused in if !isFocused { send() } }
@@ -343,49 +404,43 @@ private struct PPIField: View {
     }
 }
 
-/// The panels drawn to scale with the calibrated gaps between them, so a wrong number is
-/// visible as a wrong picture before the test pattern is even looked at.
-private struct PanelDiagram: View {
-    let displays: [Contract.Display]
-    let selected: String?
+/// The small picture beside a row: what the test pattern looks like when that axis is wrong.
+enum CalibrationIcon: View {
+    case position, size
 
     var body: some View {
-        Canvas { context, size in
-            let rects = displays.map {
-                CGRect(x: $0.originX, y: $0.originY, width: $0.widthMM, height: $0.heightMM)
+        Canvas { context, _ in
+            func line(_ a: CGPoint, _ b: CGPoint, _ color: Color) {
+                var path = Path()
+                path.move(to: a)
+                path.addLine(to: b)
+                context.stroke(path, with: .color(color), style: StrokeStyle(lineWidth: 2.4))
             }
-            guard let union = rects.dropFirst().reduce(rects.first, { $0?.union($1) }),
-                  union.width > 0, union.height > 0
-            else { return }
-
-            let inset: CGFloat = 8
-            let scale = min((size.width - inset * 2) / union.width,
-                            (size.height - inset * 2) / union.height)
-            let originX = (size.width - union.width * scale) / 2
-            let originY = (size.height - union.height * scale) / 2
-
-            for (display, rect) in zip(displays, rects) {
-                // y is flipped: the layout is y-up in millimetres, the canvas is y-down.
-                let drawn = CGRect(
-                    x: originX + (rect.minX - union.minX) * scale,
-                    y: originY + (union.maxY - rect.maxY) * scale,
-                    width: rect.width * scale,
-                    height: rect.height * scale
-                )
-                let path = Path(roundedRect: drawn, cornerRadius: 3)
-                let isSelected = display.uuid == selected
-                context.fill(path, with: .color(isSelected ? .accentColor.opacity(0.28)
-                                                           : .secondary.opacity(0.12)))
-                context.stroke(path, with: .color(isSelected ? .accentColor : .secondary),
-                               lineWidth: isSelected ? 2 : 1)
-
-                if drawn.width > 46 {
-                    context.draw(
-                        Text(display.name).font(.system(size: 9)).foregroundStyle(.secondary),
-                        at: CGPoint(x: drawn.midX, y: drawn.midY)
-                    )
+            func arc(center: CGPoint, radius: Double, from: Double, to: Double) {
+                var path = Path()
+                let steps = 48
+                for i in 0...steps {
+                    let angle = (from + (to - from) * Double(i) / Double(steps)) * .pi / 180
+                    let point = CGPoint(x: center.x + radius * cos(angle),
+                                        y: center.y + radius * sin(angle))
+                    if i == 0 { path.move(to: point) } else { path.addLine(to: point) }
                 }
+                context.stroke(path, with: .color(.white), style: StrokeStyle(lineWidth: 2.4))
+            }
+            switch self {
+            case .position:
+                let yellow = Color(red: 1, green: 0.85, blue: 0.2)
+                let green = Color(red: 0.2, green: 1, blue: 0.75)
+                line(CGPoint(x: 6, y: 32), CGPoint(x: 20, y: 24), yellow)
+                line(CGPoint(x: 24, y: 15), CGPoint(x: 38, y: 7), yellow)
+                line(CGPoint(x: 6, y: 12), CGPoint(x: 20, y: 20), green)
+                line(CGPoint(x: 24, y: 29), CGPoint(x: 38, y: 37), green)
+            case .size:
+                arc(center: CGPoint(x: 20, y: 22), radius: 12, from: 270, to: 90)
+                arc(center: CGPoint(x: 24, y: 22), radius: 15, from: -90, to: 90)
             }
         }
+        .background(Color(red: 0.063, green: 0.078, blue: 0.114))
+        .clipShape(RoundedRectangle(cornerRadius: 8))
     }
 }

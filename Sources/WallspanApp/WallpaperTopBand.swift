@@ -4,53 +4,71 @@
 import AppKit
 import SwiftUI
 
+enum Band {
+    static let color = Color(red: 0.137, green: 0.165, blue: 0.22)
+}
+
+/// The dark band that heads a window: the title beside the traffic lights, then `content`.
+/// A drag on its empty parts moves the window, as a title bar does.
+struct DarkBand<Content: View>: View {
+    let title: String
+    /// Room for the traffic lights, which the window draws over this band.
+    var leadingInset: CGFloat = 76
+    var spacing: CGFloat = 8
+    var bottomPadding: CGFloat = 16
+    @ViewBuilder var content: Content
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: spacing) {
+            HStack(spacing: 0) {
+                Color.clear.frame(width: leadingInset, height: 22)
+                Text(title).font(.system(size: 15, weight: .semibold))
+                Spacer()
+            }
+            .padding(.top, 4)
+            content
+        }
+        .padding(.horizontal, 20).padding(.bottom, bottomPadding)
+        .background(WindowDragArea())
+        .background(Band.color)
+        .environment(\.colorScheme, .dark)
+    }
+}
+
 /// The displays with the wallpaper across them, and the controls that act on it.
 struct TopBand: View {
     @ObservedObject var library: WallpaperLibrary
 
-    private static let band = Color(red: 0.137, green: 0.165, blue: 0.22)
-
     var body: some View {
         let ready = library.canShow && !library.busy
         let block = library.wallspanBlock
-        VStack(alignment: .leading, spacing: 8) {
-        // Room for the traffic lights, which the window draws over this band.
-        HStack(spacing: 0) {
-            Color.clear.frame(width: 76, height: 22)
-            Text("Wallspan").font(.system(size: 15, weight: .semibold))
-            Spacer()
-        }
-        .padding(.top, 4)
-        HStack(alignment: .center, spacing: 28) {
-            StageView(current: library.current, layout: library.layout)
-                .frame(maxWidth: .infinity, minHeight: 150, maxHeight: 150)
-            VStack(alignment: .leading, spacing: 12) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(library.current?.name ?? "No wallpaper yet")
-                        .font(.system(size: 17, weight: .semibold)).lineLimit(1)
-                    Text(library.statusLine).foregroundStyle(.secondary)
+        DarkBand(title: "Wallspan") {
+            HStack(alignment: .center, spacing: 28) {
+                StageView(current: library.current, layout: library.layout)
+                    .frame(maxWidth: .infinity, minHeight: 150, maxHeight: 150)
+                VStack(alignment: .leading, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(library.current?.name ?? "No wallpaper yet")
+                            .font(.system(size: 17, weight: .semibold)).lineLimit(1)
+                        Text(library.statusLine).foregroundStyle(.secondary)
+                    }
+                    switchRow("Enable Wallspan", isOn: Binding(
+                        get: { library.cycling.wallspanOn }, set: { library.setWallspan($0) }),
+                        enabled: block == nil && !library.busy,
+                        help: block ?? "Keeps the wallpaper on every desktop and display.")
+                    switchRow("Rotate", isOn: Binding(
+                        get: { library.cycling.rotateOn }, set: { library.setRotate($0) }),
+                        enabled: ready, help: "Changes the wallpaper on the interval.",
+                        label: "Rotate wallpapers")
+                    HStack(spacing: 8) {
+                        intervalPicker.disabled(!ready)
+                        Button("Next Wallpaper") { library.next() }
+                            .disabled(!library.nextEnabled || library.busy)
+                    }
                 }
-                switchRow("Enable Wallspan", isOn: Binding(
-                    get: { library.cycling.wallspanOn }, set: { library.setWallspan($0) }),
-                    enabled: block == nil && !library.busy,
-                    help: block ?? "Keeps the wallpaper on every desktop and display.")
-                switchRow("Rotate", isOn: Binding(
-                    get: { library.cycling.rotateOn }, set: { library.setRotate($0) }),
-                    enabled: ready, help: "Changes the wallpaper on the interval.",
-                    label: "Rotate wallpapers")
-                HStack(spacing: 8) {
-                    intervalPicker.disabled(!ready)
-                    Button("Next Wallpaper") { library.next() }
-                        .disabled(!library.nextEnabled || library.busy)
-                }
+                .frame(width: 250)
             }
-            .frame(width: 250)
         }
-        }
-        .padding(.horizontal, 20).padding(.bottom, 16)
-        .background(WindowDragArea())
-        .background(Self.band)
-        .environment(\.colorScheme, .dark)
     }
 
     private func switchRow(
@@ -86,7 +104,7 @@ struct TopBand: View {
 }
 
 /// Lets a drag on the band's empty parts move the window, as a title bar does.
-private struct WindowDragArea: NSViewRepresentable {
+struct WindowDragArea: NSViewRepresentable {
     final class DragView: NSView {
         override var mouseDownCanMoveWindow: Bool { true }
     }
@@ -96,32 +114,65 @@ private struct WindowDragArea: NSViewRepresentable {
 }
 
 /// The real arrangement of the displays, with the current wallpaper spanned across all of them
-/// and clipped to each panel.
+/// and clipped to each panel. With `onSelect` set, each panel is a button and `selected` is ringed.
 struct StageView: View {
     let current: WallpaperLibrary.CurrentWallpaper?
     let layout: Contract.Layout?
+    var selected: String?
+    var onSelect: ((String) -> Void)?
+
+    /// Room the selection ring needs outside the panels.
+    private static let ringRoom: CGFloat = 6
+    /// Each selectable panel is drawn this much smaller per side, so a ring clears its neighbor.
+    private static let gutter: CGFloat = 4
 
     var body: some View {
-        GeometryReader { size in
-            let stage = WallpaperChoice.stage(layout?.displays ?? [], fitting: size.size)
+        let picture = GeometryReader { size in
+            let room = onSelect == nil && selected == nil ? 0 : Self.ringRoom
+            let fitting = CGSize(width: max(size.size.width - room * 2, 0),
+                                 height: max(size.size.height - room * 2, 0))
+            let stage = WallpaperChoice.stage(layout?.displays ?? [], fitting: fitting)
             ZStack(alignment: .topLeading) {
-                ForEach(Array(stage.panels.enumerated()), id: \.offset) { _, panel in
-                    PreviewImage(
-                        sources: current?.sources ?? [], box: Self.coarse(stage.union.size),
-                        placeholder: false)
-                        .frame(width: stage.union.width, height: stage.union.height)
-                        .offset(x: stage.union.minX - panel.minX, y: stage.union.minY - panel.minY)
-                        .frame(width: panel.width, height: panel.height, alignment: .topLeading)
-                        .background(Color.black.opacity(0.35))
-                        .clipShape(RoundedRectangle(cornerRadius: 6))
-                        .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color(white: 0.08), lineWidth: 3))
-                        .offset(x: panel.minX, y: panel.minY)
+                ForEach(Array(stage.panels.enumerated()), id: \.offset) { index, panel in
+                    let id = index < stage.ids.count ? stage.ids[index] : nil
+                    let gap = room == 0 ? 0 : Self.gutter
+                    panelView(panel.insetBy(dx: gap, dy: gap), union: stage.union, id: id)
+                        .offset(x: panel.minX + gap + room, y: panel.minY + gap + room)
+                        .zIndex(id != nil && id == selected ? 1 : 0)
                 }
             }
             .frame(width: size.size.width, height: size.size.height, alignment: .topLeading)
         }
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(label)
+        if onSelect == nil {
+            picture.accessibilityElement(children: .ignore).accessibilityLabel(label)
+        } else {
+            picture.accessibilityElement(children: .contain).accessibilityLabel(label)
+        }
+    }
+
+    @ViewBuilder
+    private func panelView(_ panel: CGRect, union: CGRect, id: String?) -> some View {
+        let isSelected = id != nil && id == selected
+        let drawn = PreviewImage(
+            sources: current?.sources ?? [], box: Self.coarse(union.size), placeholder: false)
+            .frame(width: union.width, height: union.height)
+            .offset(x: union.minX - panel.minX, y: union.minY - panel.minY)
+            .frame(width: panel.width, height: panel.height, alignment: .topLeading)
+            .background(Color.black.opacity(0.35))
+            .clipShape(RoundedRectangle(cornerRadius: 6))
+            .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color(white: 0.08), lineWidth: 3))
+            .background(RoundedRectangle(cornerRadius: 6).fill(Color.white).padding(-2).opacity(isSelected ? 1 : 0))
+            .background(RoundedRectangle(cornerRadius: 6).fill(Color.accentColor).padding(-5).opacity(isSelected ? 1 : 0))
+        if let id, let onSelect {
+            let name = layout?.displays.first { $0.uuid == id }?.name ?? "Display"
+            Button { onSelect(id) } label: { drawn }
+                .buttonStyle(.plain)
+                .accessibilityLabel(name)
+                .accessibilityHint("Select \(name)")
+                .accessibilityAddTraits(isSelected ? .isSelected : [])
+        } else {
+            drawn
+        }
     }
 
     /// Rounded up to 64 pt so a resize does not decode again on every frame.

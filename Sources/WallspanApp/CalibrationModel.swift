@@ -77,13 +77,8 @@ final class CalibrationModel: ObservableObject {
         return displays.first?.uuid
     }
 
-    /// A horizontal gap, read in pixels of the panel on its left. Two panels of differing
-    /// density disagree on what a pixel is worth, so it is measured against one of them.
     func gapDescription(_ gap: Contract.Gap) -> String {
-        guard let left = displays.first(where: { $0.uuid == gap.leftUUID }) else {
-            return String(format: "%.1f mm", gap.gapMM)
-        }
-        return String(format: "%.0f px", gap.gapMM * left.densityX)
+        CalibrationText.gapDescription(gap, displays: displays)
     }
 
     // MARK: - lifecycle
