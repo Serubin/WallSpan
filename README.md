@@ -469,8 +469,10 @@ and forks send nothing.
 - **Video wallpapers.** macOS's `.mov` wallpapers are reported as unsupported. Only still
   images and dynamic HEICs are spanned.
 - **One `cycle` at a time.** A second one exits and names the pid holding the lock.
-- **The render cache never evicts.** It lives in
-  `~/Library/Application Support/wallspan/rendered` and is safe to delete.
+- **The render cache keeps about 50 sets.** It lives in
+  `~/Library/Application Support/wallspan/rendered`. Past that, the least recently used
+  are removed, but never one a desktop or Space still shows, nor one touched in the last
+  ten minutes. `wallspan storage clear-cache` removes every set nothing uses.
 - **Some of the image is discarded.** Anything behind a bezel, or above and below a shorter
   screen, isn't shown - roughly a third of the source with an ultrawide beside a portrait
   panel. `wallspan layout show` prints the figure.

@@ -398,6 +398,13 @@ func applyOnce(
 
 let args = Args(CommandLine.arguments)
 
+// What the render-cache prune checks before it deletes; the core never reads these itself.
+WallpaperApplier.pruneSources = .init(
+    wallpaperStore: FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        .appendingPathComponent("com.apple.wallpaper/Store/Index.plist"),
+    currentImage: { StatusStore.load().currentImage },
+    log: { FileHandle.standardError.write(Data("\($0)\n".utf8)) })
+
 func cmdInfo() throws {
     let layout = try PhysicalLayoutStore.current()
     if jsonMode { emit(Contract.LayoutReport(layout), as: "layout") }
