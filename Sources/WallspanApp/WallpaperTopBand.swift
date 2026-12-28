@@ -127,14 +127,16 @@ struct StageView: View {
     var selected: String?
     var onSelect: ((String) -> Void)?
 
-    /// Room the selection ring needs outside the panels.
-    private static let ringRoom: CGFloat = 6
+    /// Kept clear around the panels; with `gutter` it leaves the ring 6 pt inside the edges.
+    static let ringRoom: CGFloat = 6
     /// Each selectable panel is drawn this much smaller per side, so a ring clears its neighbor.
-    private static let gutter: CGFloat = 4
+    static let gutter: CGFloat = 4
+
+    private var isSelectable: Bool { onSelect != nil || selected != nil }
 
     var body: some View {
         let picture = GeometryReader { size in
-            let room = onSelect == nil && selected == nil ? 0 : Self.ringRoom
+            let room = isSelectable ? Self.ringRoom : 0
             let fitting = CGSize(width: max(size.size.width - room * 2, 0),
                                  height: max(size.size.height - room * 2, 0))
             let stage = WallpaperChoice.stage(layout?.displays ?? [], fitting: fitting)
@@ -156,28 +158,62 @@ struct StageView: View {
         }
     }
 
+    /// A selectable panel's look: 1 pt edge, 2 pt gap, 2 pt ring, all concentric with the
+    /// panel's own corners.
+    struct Chrome: Equatable {
+        static let edgeWidth: CGFloat = 1
+        static let gap: CGFloat = 2
+        static let ringWidth: CGFloat = 2
+        /// How far the ring's outer edge sits outside the panel.
+        static let outset = gap + ringWidth
+
+        var radius: CGFloat
+        var ringRadius: CGFloat
+        /// The rect the ring is stroked inside: the panel grown by `outset`.
+        var ringRect: CGRect
+
+        init(panel: CGRect) {
+            radius = min(5, min(panel.width, panel.height) / 4)
+            ringRadius = radius + Self.outset
+            ringRect = panel.insetBy(dx: -Self.outset, dy: -Self.outset)
+        }
+    }
+
     @ViewBuilder
     private func panelView(_ panel: CGRect, union: CGRect, id: String?) -> some View {
         let isSelected = id != nil && id == selected
-        let drawn = PreviewImage(
+        let chrome = Chrome(panel: CGRect(origin: .zero, size: panel.size))
+        let r = isSelectable ? chrome.radius : 6
+        let image = PreviewImage(
             sources: current?.sources ?? [], box: Self.coarse(union.size), placeholder: false)
             .frame(width: union.width, height: union.height)
             .offset(x: union.minX - panel.minX, y: union.minY - panel.minY)
             .frame(width: panel.width, height: panel.height, alignment: .topLeading)
             .background(Color.black.opacity(0.35))
-            .clipShape(RoundedRectangle(cornerRadius: 6))
-            .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color(white: 0.08), lineWidth: 3))
-            .background(RoundedRectangle(cornerRadius: 6).fill(Color.white).padding(-2).opacity(isSelected ? 1 : 0))
-            .background(RoundedRectangle(cornerRadius: 6).fill(Color.accentColor).padding(-5).opacity(isSelected ? 1 : 0))
-        if let id, let onSelect {
-            let name = layout?.displays.first { $0.uuid == id }?.name ?? "Display"
-            Button { onSelect(id) } label: { drawn }
-                .buttonStyle(.plain)
-                .accessibilityLabel(name)
-                .accessibilityHint("Select \(name)")
-                .accessibilityAddTraits(isSelected ? .isSelected : [])
+            .clipShape(RoundedRectangle(cornerRadius: r))
+        if isSelectable {
+            // The image spans every display and clipping does not limit hit testing.
+            let drawn = image
+                .allowsHitTesting(false)
+                .overlay(RoundedRectangle(cornerRadius: r)
+                    .strokeBorder(Color.black.opacity(0.45), lineWidth: Chrome.edgeWidth))
+                .background(RoundedRectangle(cornerRadius: chrome.ringRadius)
+                    .strokeBorder(Color.accentColor, lineWidth: Chrome.ringWidth)
+                    .padding(-Chrome.outset)
+                    .opacity(isSelected ? 1 : 0))
+                .contentShape(RoundedRectangle(cornerRadius: r))
+            if let id, let onSelect {
+                let name = layout?.displays.first { $0.uuid == id }?.name ?? "Display"
+                Button { onSelect(id) } label: { drawn }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(name)
+                    .accessibilityHint("Select \(name)")
+                    .accessibilityAddTraits(isSelected ? .isSelected : [])
+            } else {
+                drawn
+            }
         } else {
-            drawn
+            image.overlay(RoundedRectangle(cornerRadius: r).stroke(Color(white: 0.08), lineWidth: 3))
         }
     }
 
