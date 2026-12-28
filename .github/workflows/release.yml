@@ -129,6 +129,17 @@ jobs:
             exit 1
           fi
 
+          # GitHub refuses to create a release at a commit whose workflow files differ from main's.
+          rc=0; DRIFT="$(Scripts/check-workflow-drift.sh --base origin/main "$SHA")" || rc=$?
+          if [ "$rc" = 1 ]; then
+            echo "::error::$SHA adds or changes files under .github/workflows that main does not have, so GitHub will refuse to release it; pick a commit whose workflow files match main"
+            printf '%s\n' "$DRIFT"
+            exit 1
+          elif [ "$rc" != 0 ]; then
+            echo "::error::could not compare $SHA's workflow files with main"
+            exit 1
+          fi
+
           {
             echo "sha=$SHA"
             echo "tag=$TAG"

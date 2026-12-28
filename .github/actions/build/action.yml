@@ -73,7 +73,9 @@ runs:
 
     - name: Release script tests
       shell: bash
-      run: Scripts/test-resolve-version.sh
+      run: |
+        Scripts/test-resolve-version.sh
+        Scripts/test-workflow-drift.sh
 
     - name: Build Wallspan.app
       id: app
