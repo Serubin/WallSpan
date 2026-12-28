@@ -471,17 +471,34 @@ func cmdApply() throws {
     let results = try applyOnce(
         image: image, layout: layout, dryRun: dryRun,
         beforeCommit: dryRun ? nil : saveOriginalIfNeeded)
+    let cyclerUp = InstanceLock.holder() != nil
     if let recorded = CycleStatus.afterApply(
-        StatusStore.load(), image: image.path, entry: entry, dryRun: dryRun,
-        cyclerRunning: InstanceLock.holder() != nil
+        StatusStore.load(), image: image.path, entry: entry, dryRun: dryRun, cyclerRunning: cyclerUp
     ) {
         StatusStore.save(recorded)
     }
+    if cyclerUp, !dryRun { handToCycler(image: image, entry: entry) }
     if jsonMode {
         emit(Contract.AppliedReport(
             image: image, dryRun: dryRun, results: results,
             dynamic: try DynamicWallpaper.detect(image)
         ), as: "applied")
+    }
+}
+
+/// Asks the running cycler (paused included) to adopt what apply just put up, as a show, so
+/// its Space and layout re-asserts keep it. An unreadable selection.json is never replaced.
+func handToCycler(image: URL, entry: String?) {
+    guard case .success(let selection) = SelectionStore.load() else {
+        FileHandle.standardError.write(Data(
+            ("selection.json could not be read, so the running cycler was not told; "
+             + "it may put its own wallpaper back\n").utf8))
+        return
+    }
+    let shown = selection.showing(SelectionEntry.forApplied(image: image.path, entry: entry))
+    do { try SelectionStore.save(shown) } catch {
+        FileHandle.standardError.write(Data(
+            "could not ask the running cycler to adopt this wallpaper: \(error)\n".utf8))
     }
 }
 
@@ -991,17 +1008,41 @@ func cmdSelfTest() throws {
     if !report.passed { exit(1) }
 }
 
+/// Makes status stop naming what restore replaced, and tells a running cycler to forget it.
+func recordRestore(_ restoredPaths: [String]) {
+    let now = Date()
+    StatusStore.save(CycleStatus.afterRestore(
+        StatusStore.load(), restoredPaths: restoredPaths,
+        attachedDisplays: WallpaperApplier.restorableDisplayCount, at: now))
+    // With a cycler up it clears shownKey itself on seeing the marker, avoiding a racing write.
+    if InstanceLock.holder() == nil {
+        var state = StateStore.load()
+        if state.shownKey != nil {
+            state.shownKey = nil
+            try? StateStore.save(state)
+        }
+    }
+    do { try RestoreMarker.save(now) } catch {
+        FileHandle.standardError.write(Data(
+            "could not tell the running cycler about the restore: \(error)\n".utf8))
+    }
+}
+
 func cmdRestore() throws {
     let state = StateStore.load()
     guard let snaps = state.originalWallpaper, !snaps.isEmpty else {
         fail("no saved wallpaper to restore (wallspan has not applied anything yet)",
              code: .noSavedWallpaper)
     }
+    // Held past the status write below, so `storage` never sees the desktop ahead of status.json.
+    let cacheLock = CacheLock.shared()
+    defer { withExtendedLifetime(cacheLock) {} }
     let restored = try WallpaperApplier.restore(snaps)
     guard !restored.isEmpty else {
         fail("none of the \(snaps.count) saved display(s) are attached; nothing restored",
              code: .noSavedWallpaper)
     }
+    recordRestore(restored.map(\.path))
     if jsonMode {
         emit(Contract.RestoredReport(restored: restored, skipped: snaps.count - restored.count),
              as: "restored")
@@ -1087,6 +1128,11 @@ final class Cycler {
     var folderSkip: CycleStatus.Skipped?
     /// The key of a wallpaper shown on request that is still on screen, in memory only.
     var shownOverride: String?
+    /// The restore marker's modification date as last handled, so only a new restore acts.
+    var restoreMarkerMTime: Date?
+    /// When the cycler last put a wallpaper on screen, to tell a commit from before a restore
+    /// from one after it.
+    var lastCommittedAt: Date?
     /// The last show request started, so one render is not started twice for it.
     var showStamp: ShowStamp?
     /// A show that could not start yet: unusable, or a commit was running. Retried by the watch.
@@ -1183,6 +1229,8 @@ final class Cycler {
             } else {
                 self.pollForEntry()
             }
+            // After the reload, so a show request that landed before the restore is cancelled by it.
+            self.handleRestore()
             // Calibration edits the layout without reconfiguring a display, so nothing else
             // tells a running cycle the desktop is now drawn for the wrong one.
             let l = modified(PhysicalLayoutStore.configURL)
@@ -1193,6 +1241,35 @@ final class Cycler {
         }
         RunLoop.main.add(t, forMode: .common)
         configWatch = t
+    }
+
+    /// `wallspan restore` replaced what is on screen: forgets it, so nothing puts it back and
+    /// status stops naming it. A wallpaper put up after the restore is left alone.
+    func handleRestore() {
+        let marker = RestoreMarker.modified()
+        guard marker != restoreMarkerMTime, !applying else { return }
+        restoreMarkerMTime = marker
+        guard let restoredAt = RestoreMarker.load() else { return }
+        if let committed = lastCommittedAt, committed > restoredAt { return }
+        if case .show(_, let stamp)? = pendingOrigin, let asked = stamp?.date, asked > restoredAt {
+            return
+        }
+        print("[\(timestamp())] restored: forgetting the wallpaper it replaced")
+        current = nil
+        currentKey = nil
+        shownOverride = nil
+        shownPin = nil
+        coverage.clear()
+        if case .advance(_, true)? = pendingOrigin {
+            // The entry was never shown, so the next advance starts with it.
+            if let img = pendingImage { playlist?.unconsume(img) }
+            if let key = pendingKey { selectionWalk?.unconsume(key) }
+        }
+        cancelRender("restored")
+        var state = StateStore.load()
+        state.shownKey = nil
+        try? StateStore.save(state)
+        publishSource()
     }
 
     func reloadConfigIfChanged() {
@@ -1791,6 +1868,7 @@ final class Cycler {
                 return "\(error)"
             }
             shownPin = set.pin
+            lastCommittedAt = Date()
             guard epoch == coverageEpoch else { return nil }
             for key in reached where displays?.contains(key.display) ?? true {
                 coverage.record(display: key.display, space: key.space)
@@ -2421,6 +2499,7 @@ func cmdCycle() throws {
     c.selectionError = selectionError
     c.folderSkip = initialFolderProblem
     c.selectionMTime = selectionMTime
+    c.restoreMarkerMTime = RestoreMarker.modified()
     cycler = c
 
     if initialSource.isSelection {
@@ -2765,7 +2844,8 @@ func usage() {
           PNGs and prints their paths without changing anything. A macOS dynamic
           wallpaper (a multi-frame HEIC with Apple's time-of-day, solar or
           light/dark metadata) is written as one HEIC per display, every frame
-          cropped, so each display stays dynamic.
+          cropped, so each display stays dynamic. With a cycler running or paused,
+          the cycler is handed the image as a show, so it keeps it on every Space.
 
       wallspan system list
       wallspan apply --system <name> [--dry-run]
@@ -2895,7 +2975,8 @@ func usage() {
           Offset sweep proving the geometry. Edge-to-edge layouts only.
 
       wallspan restore
-          Put back whatever wallpaper you had before wallspan first ran.
+          Put back whatever wallpaper you had before wallspan first ran. Status then
+          names it, or nothing when displays differ or one had none saved.
     """)
 }
 

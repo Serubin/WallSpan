@@ -578,6 +578,11 @@ public enum WallpaperApplier {
         }
     }
 
+    /// The screens `restore` walks, so a caller can tell whether it reached all of them.
+    public static var restorableDisplayCount: Int {
+        NSScreen.screens.filter { $0.displayID != nil }.count
+    }
+
     /// Puts back a previously captured snapshot, returning what it actually restored.
     /// Matches on UUID - `CGDirectDisplayID` is reassigned across reboots, so keying on it
     /// restores onto the wrong screens. Pre-`uuid` snapshots fall back to the ID.

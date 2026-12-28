@@ -75,12 +75,113 @@ final class ContractPayloadTests: XCTestCase {
         XCTAssertEqual(status.appliedAt, at)
     }
 
-    func testAfterApplyWritesNothingOnADryRunOrWhileACyclerRuns() {
+    func testAfterApplyWritesNothingOnADryRun() {
         let status = CycleStatus(currentImage: "/p/b.png")
         XCTAssertNil(CycleStatus.afterApply(
             status, image: "/d/a.heic", entry: "system:Sonoma", dryRun: true, cyclerRunning: false))
         XCTAssertNil(CycleStatus.afterApply(
-            status, image: "/d/a.heic", entry: "system:Sonoma", dryRun: false, cyclerRunning: true))
+            status, image: "/d/a.heic", entry: "system:Sonoma", dryRun: true, cyclerRunning: true))
+    }
+
+    func testAfterApplyWithACyclerRecordsTheImageAndKeepsItsProgress() throws {
+        let at = Date(timeIntervalSince1970: 1_700_000_000)
+        let status = CycleStatus(
+            currentImage: "/p/b.png", currentEntry: "file:/p/b.png", position: "12/40",
+            lastError: "cycler warning")
+        let next = try XCTUnwrap(CycleStatus.afterApply(
+            status, image: "/d/a.heic", entry: "system:Sonoma", dryRun: false, cyclerRunning: true,
+            at: at))
+        XCTAssertEqual(next.currentImage, "/d/a.heic")
+        XCTAssertEqual(next.currentEntry, "system:Sonoma")
+        XCTAssertEqual(next.appliedAt, at)
+        XCTAssertEqual(next.position, "12/40")
+        XCTAssertEqual(next.lastError, "cycler warning")
+        XCTAssertEqual(next.showing, "system:Sonoma")
+    }
+
+    func testAfterApplyWithACyclerShowsAPathByItsFileKey() throws {
+        let next = try XCTUnwrap(CycleStatus.afterApply(
+            CycleStatus(), image: "/p/a.png", entry: nil, dryRun: false, cyclerRunning: true))
+        XCTAssertEqual(next.showing, "file:/p/a.png")
+    }
+
+    func testAfterApplyWithNoCyclerLeavesShowingAlone() throws {
+        let next = try XCTUnwrap(CycleStatus.afterApply(
+            CycleStatus(), image: "/p/a.png", entry: nil, dryRun: false, cyclerRunning: false))
+        XCTAssertNil(next.showing)
+    }
+
+    func testAppliedEntryIsTheBuiltInOrThePath() {
+        XCTAssertEqual(SelectionEntry.forApplied(image: "/d/ID.heic", entry: "system:Sonoma"), .system("Sonoma"))
+        XCTAssertEqual(SelectionEntry.forApplied(image: "/p/a.png", entry: nil), .file("/p/a.png"))
+        XCTAssertEqual(SelectionEntry.forApplied(image: "/p/a.png", entry: nil).key, "file:/p/a.png")
+        XCTAssertEqual(SelectionEntry.forApplied(image: "/d/ID.heic", entry: "system:Sonoma").key, "system:Sonoma")
+    }
+
+    private var restoreStart: CycleStatus {
+        var status = CycleStatus(
+            currentImage: "/d/ID.heic", currentEntry: "system:Sonoma",
+            appliedAt: Date(timeIntervalSince1970: 1_700_000_000), position: "3/9",
+            lastError: "kept", intervalSeconds: 900)
+        status.showing = "system:Sonoma"
+        status.skipped = [.init(entry: "file:/x.png", problem: "gone")]
+        status.source = "selection"
+        status.cacheLockPid = 7
+        return status
+    }
+
+    func testAfterRestoreNamesTheOneRestoredPath() {
+        let at = Date(timeIntervalSince1970: 1_700_000_500)
+        let next = CycleStatus.afterRestore(
+            restoreStart, restoredPaths: ["/o/orig.heic", "/o/orig.heic"], attachedDisplays: 2, at: at)
+        XCTAssertEqual(next.currentImage, "/o/orig.heic")
+        XCTAssertNil(next.currentEntry)
+        XCTAssertNil(next.position)
+        XCTAssertEqual(next.appliedAt, at)
+        XCTAssertNil(next.showing)
+        XCTAssertEqual(next.lastError, "kept")
+        XCTAssertEqual(next.skipped, restoreStart.skipped)
+        XCTAssertEqual(next.cacheLockPid, 7)
+    }
+
+    func testAfterRestoreClearsTheNameWhenDisplaysDiffer() {
+        let next = CycleStatus.afterRestore(
+            restoreStart, restoredPaths: ["/o/a.heic", "/o/b.heic"], attachedDisplays: 2)
+        XCTAssertNil(next.currentImage)
+        XCTAssertNil(next.currentEntry)
+        XCTAssertNil(next.position)
+        XCTAssertNil(next.appliedAt)
+        XCTAssertNil(next.showing)
+        XCTAssertEqual(next.lastError, "kept")
+        XCTAssertEqual(next.source, "selection")
+        XCTAssertEqual(next.intervalSeconds, 900)
+    }
+
+    func testAfterRestoreClearsTheNameWhenADisplayWasNotRestored() {
+        let next = CycleStatus.afterRestore(
+            restoreStart, restoredPaths: ["/o/orig.heic"], attachedDisplays: 2)
+        XCTAssertNil(next.currentImage)
+        XCTAssertNil(next.currentEntry)
+        XCTAssertNil(next.appliedAt)
+        XCTAssertNil(next.showing)
+    }
+
+    func testAfterRestoreWithNothingRestoredClearsTheName() {
+        let next = CycleStatus.afterRestore(restoreStart, restoredPaths: [], attachedDisplays: 0)
+        XCTAssertNil(next.currentImage)
+    }
+
+    func testRestoreMarkerSavesAndLoadsADateThroughAURL() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("RestoreMarker-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let url = dir.appendingPathComponent("restored.json")
+        XCTAssertNil(RestoreMarker.load(from: url))
+        let at = Date(timeIntervalSince1970: 1_700_000_000)
+        try RestoreMarker.save(at, to: url)
+        XCTAssertEqual(RestoreMarker.load(from: url), at)
+        XCTAssertEqual(url.lastPathComponent, RestoreMarker.url.lastPathComponent)
     }
 
     func testAfterApplyDropsADeadCyclersProgressAndWarning() throws {

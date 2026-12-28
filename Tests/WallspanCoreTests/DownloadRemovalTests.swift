@@ -91,6 +91,16 @@ final class DownloadRemovalTests: XCTestCase {
         XCTAssertTrue(fx.exists(file))
     }
 
+    func testRefusesTheBuiltInAStatusWrittenByAnApplyWithACyclerNames() throws {
+        let file = try fx.download("Alpha", assetID: "asset-a")
+        let status = try XCTUnwrap(CycleStatus.afterApply(
+            CycleStatus(currentImage: "/elsewhere/other.heic"), image: file.path,
+            entry: "system:Alpha", dryRun: false, cyclerRunning: true))
+        fx.live = StorageLive(currentImage: status.currentImage, currentEntry: status.currentEntry)
+        XCTAssertEqual(code("Alpha"), .wallpaperInUse)
+        XCTAssertTrue(fx.exists(file))
+    }
+
     func testRefusesTheLastEntryOfAnActiveRotation() throws {
         let file = try fx.download("Alpha", assetID: "asset-a")
         try fx.saveSelection(Selection(active: true, entries: [.system("Alpha")]))

@@ -85,17 +85,41 @@ extension CycleStatus {
         appliedAt = at
     }
 
-    /// What a one-shot `apply` writes to status, or nil when it must write nothing: on a dry
-    /// run, or while a cycler runs, since that one re-asserts its own image on Space changes.
-    /// Position and `lastError` are cleared so a dead cycler's progress does not sit under the new name.
+    /// What a one-shot `apply` writes to status, or nil on a dry run. With a cycler up
+    /// (running or paused) its position and `lastError` stay, and `showing` names the show
+    /// request the cycler is handed; with none, a dead cycler's progress and warning are cleared.
     public static func afterApply(
         _ status: CycleStatus, image: String, entry: String?, dryRun: Bool, cyclerRunning: Bool,
         at: Date = Date()
     ) -> CycleStatus? {
-        guard !dryRun, !cyclerRunning else { return nil }
+        guard !dryRun else { return nil }
         var next = status
-        next.recordApplied(image: image, entry: entry, position: nil, at: at)
-        next.lastError = nil
+        if cyclerRunning {
+            next.recordApplied(image: image, entry: entry, position: status.position, at: at)
+            next.showing = SelectionEntry.forApplied(image: image, entry: entry).key
+        } else {
+            next.recordApplied(image: image, entry: entry, position: nil, at: at)
+            next.lastError = nil
+        }
+        return next
+    }
+
+    /// What `restore` writes: the restored path when every attached display got the same one,
+    /// otherwise no name, since a display left on Wallspan's render or a mix has no single one.
+    public static func afterRestore(
+        _ status: CycleStatus, restoredPaths: [String], attachedDisplays: Int, at: Date = Date()
+    ) -> CycleStatus {
+        var next = status
+        next.showing = nil
+        if let path = restoredPaths.first, restoredPaths.count == attachedDisplays,
+           restoredPaths.allSatisfy({ $0 == path }) {
+            next.recordApplied(image: path, entry: nil, position: nil, at: at)
+        } else {
+            next.currentImage = nil
+            next.currentEntry = nil
+            next.position = nil
+            next.appliedAt = nil
+        }
         return next
     }
 
