@@ -35,7 +35,9 @@ final class CalibrationModel: ObservableObject {
     }
 
     private let runner: CLIRunner
-    private let queue = DispatchQueue(label: "net.serubin.wallspan.calibrate", qos: .userInitiated)
+    /// Shared by every window, so a closing window's resume runs before the next one reads.
+    private static let queue = DispatchQueue(
+        label: "net.serubin.wallspan.calibrate", qos: .userInitiated)
 
     private var confirmed: Contract.Layout?
     /// Sent and not yet answered, by call; a reply covers its own call and every one before.
@@ -52,7 +54,7 @@ final class CalibrationModel: ObservableObject {
 
     /// Whether *this window* paused cycling, and so owes a resume. A pause the user set
     /// themselves must survive the window closing.
-    private var didPause = false
+    private let hold = RotationHold()
     private var closed = false
 
     init(runner: CLIRunner) {
@@ -84,18 +86,21 @@ final class CalibrationModel: ObservableObject {
     // MARK: - lifecycle
 
     func open() {
+        let hold = self.hold
         exclusive { runner in
             // Read before writing: this is the only chance to learn the pre-existing pause
             // state, and pausing first would destroy the answer.
             let status = try? runner.status()
             let wasPaused = status?.paused ?? false
             let running = status?.running ?? false
-            if running, !wasPaused { try? runner.run(["pause"]) }
-            let layout = try runner.layout()
-            return (layout, running && !wasPaused)
-        } then: { [weak self] layout, paused in
+            if running, !wasPaused {
+                // Owed from here, not once the read succeeds: the pause is already sent.
+                hold.owed = true
+                try? runner.run(["pause"])
+            }
+            return try runner.layout()
+        } then: { [weak self] layout in
             guard let self else { return }
-            self.didPause = paused
             self.confirm(layout)
             if self.selectedUUID == nil { self.selectedUUID = layout.displays.first?.uuid }
         }
@@ -110,11 +115,14 @@ final class CalibrationModel: ObservableObject {
         closed = true
 
         let runner = self.runner
-        let resume = didPause
-        queue.async {
-            if resume { try? runner.run(["resume"]) }
+        let hold = self.hold
+        Self.queue.async {
+            if hold.owed {
+                hold.owed = false
+                try? runner.run(["resume"])
+            }
         }
-        if waiting { queue.sync {} }
+        if waiting { Self.queue.sync {} }
     }
 
     /// Re-reads the layout, for when the screens changed under it.
@@ -311,7 +319,7 @@ final class CalibrationModel: ObservableObject {
         coalescedOutstanding += 1
 
         let runner = self.runner
-        queue.async { [weak self] in
+        Self.queue.async { [weak self] in
             let outcome = Result { try runner.json(Contract.Layout.self, key: "layout", args) }
             DispatchQueue.main.async {
                 guard let self else { return }
@@ -376,7 +384,7 @@ final class CalibrationModel: ObservableObject {
         busyOutstanding += 1
         busy = true
         let runner = self.runner
-        queue.async { [weak self] in
+        Self.queue.async { [weak self] in
             let outcome = Result { try work(runner) }
             DispatchQueue.main.async {
                 guard let self else { return }
@@ -392,6 +400,11 @@ final class CalibrationModel: ObservableObject {
             }
         }
     }
+}
+
+/// Whether the window owes a resume. Touched only on `CalibrationModel.queue`.
+private final class RotationHold: @unchecked Sendable {
+    var owed = false
 }
 
 /// The identifier the CLI reports displays by, matching how macOS keys its own wallpaper
