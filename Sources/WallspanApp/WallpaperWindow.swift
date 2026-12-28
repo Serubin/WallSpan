@@ -9,19 +9,25 @@ import SwiftUI
 final class WallpaperWindowController: NSObject, NSWindowDelegate {
     private var window: NSWindow?
     private var library: WallpaperLibrary?
+    private var settings: SettingsModel?
+    private let route = WindowRoute()
     /// The first becoming-key follows `show`, which has just reloaded.
     private var skipNextKey = false
 
-    func show(library: WallpaperLibrary) {
+    func show(library: WallpaperLibrary, settings: SettingsModel, page: WindowPage) {
         NSApp.activate(ignoringOtherApps: true)
+        route.page = page
         if let window {
             window.makeKeyAndOrderFront(nil)
             return
         }
 
         self.library = library
+        self.settings = settings
         let controller = NSHostingController(
-            rootView: WallpaperView(library: library) { [weak self] in self?.window?.close() })
+            rootView: WallpaperView(library: library, route: route, settings: settings) {
+                [weak self] in self?.window?.close()
+            })
         let window = NSWindow(contentViewController: controller)
         // The band's own "Wallspan" title and the real traffic lights sit in the dark band;
         // the title stays set for the Window menu and VoiceOver.
@@ -47,6 +53,7 @@ final class WallpaperWindowController: NSObject, NSWindowDelegate {
             skipNextKey = false
             return
         }
+        if route.page == .settings { settings?.onAppear?() }
         guard let library, !library.busy else { return }
         library.reload()
     }
@@ -54,6 +61,7 @@ final class WallpaperWindowController: NSObject, NSWindowDelegate {
     func windowWillClose(_ notification: Notification) {
         library?.windowDidClose()
         library = nil
+        settings = nil
         window?.delegate = nil
         window = nil
     }

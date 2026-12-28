@@ -831,9 +831,9 @@ final class WallpaperChoiceTests: XCTestCase {
     // MARK: - menu and text
 
     func testTheMenuTitleReportsADownload() {
-        XCTAssertEqual(C.menuTitle(fraction: nil, verifying: false), "Wallpapers…")
-        XCTAssertEqual(C.menuTitle(fraction: 0.426, verifying: false), "Wallpapers — Downloading 42%")
-        XCTAssertEqual(C.menuTitle(fraction: 1, verifying: true), "Wallpapers — Verifying")
+        XCTAssertEqual(C.menuTitle(fraction: nil, verifying: false), "Choose Wallpapers…")
+        XCTAssertEqual(C.menuTitle(fraction: 0.426, verifying: false), "Choose Wallpapers — Downloading 42%")
+        XCTAssertEqual(C.menuTitle(fraction: 1, verifying: true), "Choose Wallpapers — Verifying")
     }
 
     func testIntervalsReadNaturally() {

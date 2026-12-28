@@ -5,7 +5,7 @@ import AppKit
 import SwiftUI
 
 /// Hosts the calibration view and the overlay it drives. One instance only — two would both
-/// pause and resume cycling, and the second to close would resume what the first still owned.
+/// turn Rotate off and on, and the second to close would resume what the first still owned.
 final class CalibrationWindowController: NSObject, NSWindowDelegate {
     private var window: NSWindow?
     private var model: CalibrationModel?
@@ -59,7 +59,7 @@ final class CalibrationWindowController: NSObject, NSWindowDelegate {
     }
 
     /// Covers the close button, Done, and the window being closed any other way — all of
-    /// them have to save what the screens show and return cycling to how it was found.
+    /// them have to save what the screens show and return Rotate to how it was found.
     func windowWillClose(_ notification: Notification) {
         model?.close()
         overlay?.tearDown()

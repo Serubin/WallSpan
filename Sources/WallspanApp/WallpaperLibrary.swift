@@ -412,20 +412,35 @@ final class WallpaperLibrary: ObservableObject {
     var nextEnabled: Bool { WallpaperChoice.nextEnabled(situation) }
 
     func setWholeFolder(_ on: Bool) { run(WallpaperChoice.setWholeFolder(on, situation)) }
-    func setWallspan(_ on: Bool) { run(WallpaperChoice.setWallspan(on, situation)) }
-    func setRotate(_ on: Bool) { run(WallpaperChoice.setRotate(on, situation)) }
-    func setInterval(_ flag: String) { run(WallpaperChoice.setInterval(flag, situation)) }
-    func next() { run(WallpaperChoice.next(situation)) }
+    /// `onFailure` is for a caller with no notice line to read, such as the menu: it gets the
+    /// text of a blocked or failed action, which the window's notice shows as well.
+    func setWallspan(_ on: Bool, onFailure: ((String) -> Void)? = nil) {
+        run(WallpaperChoice.setWallspan(on, situation), onFailure: onFailure)
+    }
+    func setRotate(_ on: Bool, onFailure: ((String) -> Void)? = nil) {
+        run(WallpaperChoice.setRotate(on, situation), onFailure: onFailure)
+    }
+    func setInterval(_ flag: String, onFailure: ((String) -> Void)? = nil) {
+        run(WallpaperChoice.setInterval(flag, situation), onFailure: onFailure)
+    }
+    func next(onFailure: ((String) -> Void)? = nil) {
+        run(WallpaperChoice.next(situation), onFailure: onFailure)
+    }
 
     func setFolder(_ path: String) {
         guard canShow else { return }
         start(WallpaperChoice.setFolder(path))
     }
 
-    private func run(_ decision: WallpaperChoice.Decision) {
+    private func run(
+        _ decision: WallpaperChoice.Decision, onFailure: ((String) -> Void)? = nil
+    ) {
         switch decision {
-        case .run(let change): start(change)
-        case .blocked(let why): if !why.isEmpty { notice = .failure(why) }
+        case .run(let change): start(change, onFailure: onFailure)
+        case .blocked(let why):
+            guard !why.isEmpty else { return }
+            notice = .failure(why)
+            onFailure?(why)
         }
     }
 
@@ -433,7 +448,8 @@ final class WallpaperLibrary: ObservableObject {
 
     /// One action at a time on the CLI queue, its steps in order; the first failure stops it.
     private func start(
-        _ change: WallpaperChoice.Change, leaving: String? = nil, next: String? = nil
+        _ change: WallpaperChoice.Change, leaving: String? = nil, next: String? = nil,
+        onFailure: ((String) -> Void)? = nil
     ) {
         guard !busy, let resolution else { return }
         busy = true
@@ -454,20 +470,23 @@ final class WallpaperLibrary: ObservableObject {
                 }
             }
             DispatchQueue.main.async {
-                self?.finish(change, failure: failure, generation: generation, runner: runner,
-                             leaving: leaving)
+                self?.finish(
+                    change, failure: failure, generation: generation, runner: runner,
+                    leaving: leaving, onFailure: onFailure)
             }
         }
     }
 
     private func finish(
         _ change: WallpaperChoice.Change, failure: (index: Int, error: String)?,
-        generation: Int, runner: CLIRunner, leaving: String?
+        generation: Int, runner: CLIRunner, leaving: String?, onFailure: ((String) -> Void)?
     ) {
         busy = false
         onRefresh?()
         if let failure {
-            notice = .failure(WallpaperChoice.report(change, failedAt: failure.index, error: failure.error))
+            let text = WallpaperChoice.report(change, failedAt: failure.index, error: failure.error)
+            notice = .failure(text)
+            onFailure?(text)
             pendingTicks = [:]
             // What is up is whatever the cycler says, not what was asked for.
             shownID = nil
