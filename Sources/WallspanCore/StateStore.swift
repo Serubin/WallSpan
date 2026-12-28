@@ -40,6 +40,11 @@ public struct WallspanState: Codable {
     public var selectionOrder: [String]?
     public var selectionIndex: Int?
     public var selectionShuffled: Bool?
+    /// The last show request this cycler applied, so a restart does not apply it again.
+    public var showingApplied: ShowStamp?
+    /// The entry key last put on screen (`file:<path>` for a folder image), so a paused
+    /// cycler can put back what was showing after a restart.
+    public var shownKey: String?
 
     public init() {}
 

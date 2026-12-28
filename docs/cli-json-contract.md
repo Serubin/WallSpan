@@ -94,8 +94,9 @@ a feature arrived.
 | `config show --json` | `config` | |
 | `config set … --json` | `config` | The state after the write. |
 | `select show --json` | `selection` | The chosen list and what each entry resolves to. See below. |
-| `select set <entry>… --json` | `selection` | Replaces the list and switches it on. |
+| `select set <entry>… [--with-folder\|--without-folder] --json` | `selection` | Replaces the list and switches it on; `--with-folder` also rotates every image in the folder. |
 | `select folder --json` | `selection` | Switches the list off; the entries are kept. |
+| `show <entry> --json` / `show --clear --json` | `selection` | Puts one wallpaper up now without touching the rotation. See below. |
 | `status --json` | `status` | Everything a status display needs. See below. |
 | `pause --json` / `resume --json` | `config` | |
 | `next --json` | `next` | `{pid, signal}`. The effect is async — poll `status` for it. |
@@ -137,17 +138,21 @@ countdown for a cycler that died an hour ago.
 - `selectionCount` — entries stored in `selection.json`, counted while `source` is `folder`
   too, because `select folder` keeps them.
 - `selectionError` — `null`, or why `selection.json` cannot be read.
+- `showing` — `null`, or the key (`system:<name>` or `file:<path>`) of a wallpaper put up by
+  `show` that is still on screen. The rotation taking over clears it. `null` while nothing runs.
+- `includeFolder` — whether the rotation also takes every image in the folder.
 - `skipped` — `[{entry, problem}]` the last advance or hold check could not use, empty when
   nothing was skipped. `entry` is `system:<name>` or `file:<path>`; `problem` is a `selection`
-  problem below. A skipped entry is still in the list. An entry the cycler refused as over the
-  render-memory or frame limit is reported as `unsupported_wallpaper` and skipped until its
-  file or the display layout changes.
-
+  problem below, or `folder:<path>` when the folder of a mixed rotation cannot be read (its
+  problem is `no_such_file`; the chosen entries keep rotating). A skipped entry is still in
+  the list. An entry the cycler refused as over the render-memory or frame limit is reported
+  as `unsupported_wallpaper` and skipped until its file or the display layout changes.
 - `currentEntry` — additive, `schema` stays 1. `system:<name>` or `file:<path>` (the form of
   `skipped[].entry`) when a chosen wallpaper is on screen, else `null`: the folder supplied
   it, nothing is applied, or the writer predates the key, so `null` means "unknown, use the
   basename of `currentImage`". The cycler writes it with `currentImage`: a chosen-list pick
-  sets it and the next folder image clears it. `wallspan apply` writes it only when no
+  or a `show` sets it, and the next folder image clears it, also inside a rotation that
+  includes the folder. `wallspan apply` writes it only when no
   cycler runs, from the canonical built-in name (`apply --system sonoma` records
   `system:Sonoma`; a plain path records `null`), and a dry run writes nothing. It survives an
   app or agent restart, and is reported whether or not a cycler runs.
@@ -163,7 +168,10 @@ dropped, keeping the first; order is kept. Nothing is written when any entry is 
 image), or `no_such_file`. A built-in that is not downloaded yet is accepted, because the app
 may be downloading it.
 
-`selection` is `{active, selectionPath, entries[]}`, every key always present. Each entry is
+`selection` is `{active, selectionPath, entries[], includeFolder, folderPath, showing,
+showingSince}`, every key always present. `includeFolder` is a boolean; `folderPath` is the
+configured folder or `null`; `showing` is `null` or shaped like an entry; `showingSince` is
+`null` or an ISO-8601 time with fractional seconds. Each entry is
 `{kind, name, path, resolvedPath, wallpaperKind, problem}`:
 
 - `kind` is `system` (with `name`, and `path` null) or `file` (with `path`, and `name` null);
@@ -193,6 +201,42 @@ refuses to start with none), and its rewrites of `state.json` restart the list's
 that cannot be parsed is never rewritten by `select folder`, which fails with
 `selection_unreadable`; `select set` replaces it. A running cycler keeps what it was running
 and sets `lastError`. A front-end feature-detects `select` in `version`'s `commands`.
+
+### The folder in the rotation
+
+`select set --with-folder` makes the rotation the chosen entries plus every image in the
+configured folder, including images added later: the cycler lists the folder again on each
+interval tick, and when the configuration changes. A chosen file that is also in the folder is
+listed once. `select set --with-folder` with no entries is the whole folder; `--without-folder`
+turns it off; with neither flag, `set` keeps the stored `includeFolder`. With no folder
+configured, `--with-folder` fails with `no_playlist_directory` and writes nothing. A folder that
+cannot be read adds no images and is reported in `status.skipped` as `folder:<path>`; the
+chosen entries keep rotating. One chosen entry beside an empty folder is held, and rotates once
+an image arrives; a held mixed rotation picks up the new image on the next interval tick.
+`source` is `selection` for a mixed rotation and `folder` for a list that is on but has no
+entries. A `selection.json` with `includeFolder` that a build without it reads rotates only
+the chosen entries, and keeps the key.
+
+### Show now
+
+`wallspan show <entry>` writes `showing` and `showingSince` to `selection.json` and nothing
+else: the entries, `active` and `includeFolder` stay as they are, and `paused` is never
+touched. An entry is `system:<name>` or a path, checked the same way as in `select set`.
+`show --clear` removes the request and leaves the screen as it is. The running cycler puts the
+wallpaper up within about five seconds whether it is rotating or paused, and it follows to
+every desktop and display like any other. A request is new when its entry or its
+`showingSince` differs from the last one applied; `show` never reuses a stamp, so two shows
+in a second are two requests. An unusable one (deleted, or a built-in not downloaded yet)
+leaves the desktop as it is, sets `lastError` and `skipped`, and applies once it can.
+
+While a show is up the rotation can be edited freely: the screen keeps the shown wallpaper
+unless the edit removes it from the rotation or switches between the folder and a list. While
+rotating, the interval restarts at the show and the rotation carries on from there. While
+paused the shown wallpaper stays, and a restart puts it back. A feature-detecting front-end
+checks for `show` in `version`'s `commands`, which also means `--with-folder` and the new
+`selection` fields exist; a CLI without it must get an upgrade message, because it accepts the
+flags and ignores them. A running agent keeps the code it started with, so an upgraded CLI
+needs the agent restarted before `show` works.
 
 ### Dynamic wallpapers
 
