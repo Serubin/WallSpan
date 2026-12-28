@@ -273,6 +273,8 @@ struct RenderedSet {
     var loaded: SourceImage?
     var renderPeak = 0
     var renderEstimate = 0
+    /// Keeps the set out of `prune` from the render until the commit, and then on screen.
+    var pin: RenderPin?
 }
 
 /// Detects, checks memory and materializes the render set; safe off the main thread.
@@ -284,6 +286,7 @@ func renderStep(
     var loaded: SourceImage?
     let dynamic = try DynamicWallpaper.detect(image)
     let rendered: [ApplyResult]
+    let pin: RenderPin
     var renderPeak = 0, renderEstimate = 0
     if let dynamic {
         let target = decodeTarget(layout)
@@ -291,7 +294,7 @@ func renderStep(
         // render of it exists.
         renderEstimate = try DynamicWallpaper.checkMemory(
             source: image, info: dynamic, layout: layout, decodeTarget: target)
-        rendered = try WallpaperApplier.materializeDynamic(
+        (rendered, pin) = try WallpaperApplier.materializeDynamicPinned(
             source: image, layout: layout, cancellation: cancellation
         ) { entry, url in
             let report = try DynamicWallpaper.renderInChild(
@@ -300,7 +303,7 @@ func renderStep(
             renderPeak = max(renderPeak, report.peakRSS ?? 0)
         }
     } else {
-        rendered = try WallpaperApplier.materialize(source: image, layout: layout) {
+        (rendered, pin) = try WallpaperApplier.materializePinned(source: image, layout: layout) {
             try cancellation?.check()
             let (source, screens) = try renderSpan(image: image, layout: layout)
             guard !screens.isEmpty else { throw ApplyError.pngEncodeFailed(image) }
@@ -312,7 +315,7 @@ func renderStep(
     }
     return RenderedSet(
         image: image, dynamic: dynamic, results: rendered, loaded: loaded,
-        renderPeak: renderPeak, renderEstimate: renderEstimate)
+        renderPeak: renderPeak, renderEstimate: renderEstimate, pin: pin)
 }
 
 /// Filters to `displays`, reports, and sets the wallpaper. Runs on the main thread.
@@ -922,6 +925,8 @@ enum ApplyOrigin {
 final class Cycler {
     var playlist: Playlist?
     var current: URL?
+    /// Pins the set on screen so a background prune cannot evict it.
+    var shownPin: RenderPin?
     /// The chosen-list entry `current` came from; nil for a folder image.
     var currentKey: String?
     /// The entry an advance in flight was picked from, recorded once its render lands.
@@ -1239,8 +1244,10 @@ final class Cycler {
         let all = Set(layout.entries.map(\.placement.uuid))
         let kind = OutputKind.of(url)
         guard !all.isEmpty,
-              WallpaperApplier.alreadyShowing(source: url, layout: layout, displays: all, kind: kind) == all
+              WallpaperApplier.alreadyShowing(source: url, layout: layout, displays: all, kind: kind) == all,
+              let claim = WallpaperApplier.claimCached(source: url, layout: layout, kind: kind)
         else { return false }
+        shownPin = claim.pin
         current = url
         currentKey = key
         drawn.drew(layout.fingerprint)
@@ -1439,6 +1446,7 @@ final class Cycler {
                 FileHandle.standardError.write("  failed: \(error)\n".data(using: .utf8)!)
                 return "\(error)"
             }
+            shownPin = set.pin
             guard epoch == coverageEpoch else { return nil }
             for key in reached where displays?.contains(key.display) ?? true {
                 coverage.record(display: key.display, space: key.space)
@@ -1725,11 +1733,11 @@ final class Cycler {
     /// Sets `img` on `displays` from files already on disk. Without them it waits for the
     /// render in flight, or starts one, and the arrival re-runs once that has landed.
     func reassert(_ img: URL, displays: Set<String>?) {
-        if let cached = WallpaperApplier.cachedResults(
+        if let claim = WallpaperApplier.claimCached(
             source: img, layout: layout, kind: OutputKind.of(img)
         ) {
             commitRendered(
-                RenderedSet(image: img, dynamic: nil, results: cached, loaded: nil),
+                RenderedSet(image: img, dynamic: nil, results: claim.results, loaded: nil, pin: claim.pin),
                 layout: layout, displays: displays)
         } else if renders.isRendering {
             spaceRerun = true

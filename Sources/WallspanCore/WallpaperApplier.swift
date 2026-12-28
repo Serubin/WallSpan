@@ -54,6 +54,16 @@ public enum OutputKind {
     }
 }
 
+/// Keeps a render set out of `WallpaperApplier.prune` for as long as it is alive.
+public final class RenderPin {
+    private let key: String
+
+    /// Takes over a count the caller already added under the pin lock.
+    fileprivate init(adopting key: String) { self.key = key }
+
+    deinit { WallpaperApplier.unpin(key) }
+}
+
 public enum WallpaperApplier {
     /// Identity of a render: same source bytes + same physical arrangement => same
     /// directory. Hashes the PHYSICAL fingerprint, so a `layout nudge` invalidates it;
@@ -175,6 +185,13 @@ public enum WallpaperApplier {
     public static func materialize(
         source: URL, layout: PhysicalLayout, render: () throws -> [RenderedScreen]
     ) throws -> [ApplyResult] {
+        try materializePinned(source: source, layout: layout, render: render).results
+    }
+
+    /// `materialize`, with the set pinned against `prune` until the returned pin is dropped.
+    public static func materializePinned(
+        source: URL, layout: PhysicalLayout, render: () throws -> [RenderedScreen]
+    ) throws -> (results: [ApplyResult], pin: RenderPin) {
         try materialize(source: source, layout: layout, kind: .png) { dir in
             try render().map { screen in
                 let url = screenFile(in: dir, uuid: screen.placement.uuid, kind: .png)
@@ -189,6 +206,16 @@ public enum WallpaperApplier {
         source: URL, layout: PhysicalLayout, cancellation: RenderCancellation? = nil,
         render: ((display: DisplayInfo, placement: Placement), URL) throws -> Void
     ) throws -> [ApplyResult] {
+        try materializeDynamicPinned(
+            source: source, layout: layout, cancellation: cancellation, render: render
+        ).results
+    }
+
+    /// `materializeDynamic`, with the set pinned until the returned pin is dropped.
+    public static func materializeDynamicPinned(
+        source: URL, layout: PhysicalLayout, cancellation: RenderCancellation? = nil,
+        render: ((display: DisplayInfo, placement: Placement), URL) throws -> Void
+    ) throws -> (results: [ApplyResult], pin: RenderPin) {
         try materialize(source: source, layout: layout, kind: .heic) { dir in
             try layout.entries.map { entry in
                 try cancellation?.check()
@@ -202,19 +229,25 @@ public enum WallpaperApplier {
     private static func materialize(
         source: URL, layout: PhysicalLayout, kind: OutputKind,
         write: (URL) throws -> [ApplyResult]
-    ) throws -> [ApplyResult] {
+    ) throws -> (results: [ApplyResult], pin: RenderPin) {
         try StateStore.ensureDirectories()
         let key = renderKey(source: source, layout: layout, kind: kind)
         let dir = StateStore.renderDirectory.appendingPathComponent(key, isDirectory: true)
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-
         let fm = FileManager.default
+        // Created and pinned in one critical section, so a prune cannot see the new set unpinned.
+        let pin = try pinLock.withLock {
+            try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            pins[pinKey(dir), default: 0] += 1
+            return RenderPin(adopting: pinKey(dir))
+        }
+
         let expected = layout.entries.map { screenFile(in: dir, uuid: $0.placement.uuid, kind: kind) }
         if expected.allSatisfy({ fm.fileExists(atPath: $0.path) }) {
             touch(dir)
-            return zip(layout.entries.map(\.display), expected).map {
+            let hit = zip(layout.entries.map(\.display), expected).map {
                 ApplyResult(display: $0, url: $1, cached: true)
             }
+            return (hit, pin)
         }
 
         let results = try write(dir)
@@ -228,7 +261,7 @@ public enum WallpaperApplier {
 
         touch(dir)
         prune()
-        return results
+        return (results, pin)
     }
 
     /// The render set already on disk for `source` at `layout`, or nil. Checks existence only
@@ -244,6 +277,31 @@ public enum WallpaperApplier {
         else { return nil }
         return zip(layout.entries.map(\.display), files).map {
             ApplyResult(display: $0, url: $1, cached: true)
+        }
+    }
+
+    /// Like `cachedResults`, but on a hit also touches the set and pins it until the returned
+    /// pin is dropped. Pinning precedes the existence check, so a prune cannot fall between.
+    public static func claimCached(
+        source: URL, layout: PhysicalLayout, kind: OutputKind = .png,
+        renderDirectory: URL = StateStore.renderDirectory
+    ) -> (results: [ApplyResult], pin: RenderPin)? {
+        let dir = renderDirectory.appendingPathComponent(
+            renderKey(source: source, layout: layout, kind: kind), isDirectory: true)
+        let files = layout.entries.map { screenFile(in: dir, uuid: $0.placement.uuid, kind: kind) }
+        guard !files.isEmpty else { return nil }
+        let key = pinKey(dir)
+        return pinLock.withLock {
+            pins[key, default: 0] += 1
+            guard files.allSatisfy({ FileManager.default.fileExists(atPath: $0.path) }) else {
+                unpinLocked(key)
+                return nil
+            }
+            touch(dir)
+            let results = zip(layout.entries.map(\.display), files).map {
+                ApplyResult(display: $0, url: $1, cached: true)
+            }
+            return (results, RenderPin(adopting: key))
         }
     }
 
@@ -294,23 +352,41 @@ public enum WallpaperApplier {
         )
     }
 
-    /// Evicts the least recently used sets beyond `cacheLimit`. The set just touched is
-    /// newest, so the wallpaper in use is never evicted.
-    static func prune(limit: Int = cacheLimit) {
+    /// Standardized set path -> live pins; every access holds `pinLock`.
+    private static let pinLock = NSLock()
+    private static var pins: [String: Int] = [:]
+
+    private static func pinKey(_ dir: URL) -> String { dir.standardizedFileURL.path }
+
+    private static func unpinLocked(_ key: String) {
+        guard let n = pins[key] else { return }
+        if n <= 1 { pins[key] = nil } else { pins[key] = n - 1 }
+    }
+
+    fileprivate static func unpin(_ key: String) {
+        pinLock.withLock { unpinLocked(key) }
+    }
+
+    /// Evicts the least recently used unpinned sets until `limit` remain, if it can. Holds
+    /// `pinLock` from listing to deletion, so a pin cannot land between the two.
+    static func prune(limit: Int = cacheLimit, renderDirectory: URL = StateStore.renderDirectory) {
         let fm = FileManager.default
-        guard let dirs = try? fm.contentsOfDirectory(
-            at: StateStore.renderDirectory,
-            includingPropertiesForKeys: [.contentModificationDateKey],
-            options: [.skipsHiddenFiles]
-        ), dirs.count > limit else { return }
+        pinLock.withLock {
+            guard let dirs = try? fm.contentsOfDirectory(
+                at: renderDirectory,
+                includingPropertiesForKeys: [.contentModificationDateKey],
+                options: [.skipsHiddenFiles]
+            ), dirs.count > limit else { return }
 
-        let newestFirst = dirs.map { url -> (URL, Date) in
-            let mtime = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?
-                .contentModificationDate ?? .distantPast
-            return (url, mtime)
-        }.sorted { $0.1 > $1.1 }
+            let oldestFirst = dirs.map { url -> (URL, Date) in
+                let mtime = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?
+                    .contentModificationDate ?? .distantPast
+                return (url, mtime)
+            }.sorted { $0.1 < $1.1 }
 
-        for (url, _) in newestFirst.dropFirst(limit) { try? fm.removeItem(at: url) }
+            let victims = oldestFirst.filter { pins[pinKey($0.0)] == nil }.prefix(dirs.count - limit)
+            for (url, _) in victims { try? fm.removeItem(at: url) }
+        }
     }
 
     /// Applies one image per display, then verifies macOS actually took it:
