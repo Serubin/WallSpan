@@ -116,7 +116,7 @@ private final class OverlayWindow: NSWindow {
 }
 
 /// One panel's view of the lattice. Not flipped: y-up, like the millimetre space it draws.
-private final class OverlayView: NSView {
+final class OverlayView: NSView {
     struct Scene: Equatable {
         var display: Contract.Display
         var anchorMM: CGPoint
@@ -136,8 +136,11 @@ private final class OverlayView: NSView {
     private weak var model: CalibrationModel?
     private let onGrab: () -> Void
     private var dragStart: NSPoint?
+    private var dragging = false
 
     private static let scrimAlpha: CGFloat = 0.85
+    /// Hand jitter during a click must not move a display.
+    static let dragThreshold: CGFloat = 3
 
     init(model: CalibrationModel, onGrab: @escaping () -> Void) {
         self.model = model
@@ -222,6 +225,7 @@ private final class OverlayView: NSView {
         onGrab()
         if model.beginDrag(on: scene.display.uuid) {
             dragStart = event.locationInWindow
+            dragging = false
             NSCursor.closedHand.set()
         }
     }
@@ -232,6 +236,12 @@ private final class OverlayView: NSView {
         guard let dragStart, let model else { return }
         let backing = window?.backingScaleFactor ?? 1
         let p = event.locationInWindow
+        // Measured from the mouse-down point once past the threshold, so a drag still
+        // follows the cursor exactly.
+        if !dragging {
+            guard hypot(p.x - dragStart.x, p.y - dragStart.y) >= Self.dragThreshold else { return }
+            dragging = true
+        }
         model.dragTo(dx: Double((p.x - dragStart.x) * backing),
                      dy: Double((p.y - dragStart.y) * backing))
     }
@@ -239,6 +249,7 @@ private final class OverlayView: NSView {
     override func mouseUp(with event: NSEvent) {
         guard dragStart != nil else { return }
         dragStart = nil
+        dragging = false
         model?.endDrag()
         NSCursor.openHand.set()
     }

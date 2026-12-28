@@ -10,6 +10,7 @@ final class CalibrationWindowController: NSObject, NSWindowDelegate {
     private var window: NSWindow?
     private var model: CalibrationModel?
     private var overlay: CalibrationOverlay?
+    private let focus = CalibrationFocus()
 
     /// `library` is only read, for the wallpaper drawn in the band.
     func show(runner: CLIRunner, library: WallpaperLibrary) {
@@ -22,7 +23,7 @@ final class CalibrationWindowController: NSObject, NSWindowDelegate {
         let model = CalibrationModel(runner: runner)
         self.model = model
 
-        let window = Self.makeWindow(model: model, library: library) { [weak self] in self?.close() }
+        let window = Self.makeWindow(model: model, library: library, focus: focus) { [weak self] in self?.close() }
         window.isReleasedWhenClosed = false
         window.delegate = self
         window.center()
@@ -42,10 +43,11 @@ final class CalibrationWindowController: NSObject, NSWindowDelegate {
 
     /// The window with its chrome and content, not yet shown or owned.
     static func makeWindow(
-        model: CalibrationModel, library: WallpaperLibrary, onDone: @escaping () -> Void
+        model: CalibrationModel, library: WallpaperLibrary, focus: CalibrationFocus,
+        onDone: @escaping () -> Void
     ) -> NSWindow {
         let controller = NSHostingController(
-            rootView: CalibrationView(model: model, library: library, onDone: onDone))
+            rootView: CalibrationView(model: model, library: library, focus: focus, onDone: onDone))
         // The band runs up under the title bar; a safe-area inset there would also count toward
         // the window's height and leave an empty strip below the buttons.
         controller.safeAreaRegions = []
@@ -64,6 +66,7 @@ final class CalibrationWindowController: NSObject, NSWindowDelegate {
     private func focusControls() {
         NSApp.activate(ignoringOtherApps: true)
         window?.makeKeyAndOrderFront(nil)
+        focus.request()
     }
 
     func close() {

@@ -4,12 +4,21 @@
 import AppKit
 import SwiftUI
 
+/// Asks the calibration view to take the keyboard back, so the arrow keys act on the display
+/// just clicked even when a text field had focus.
+final class CalibrationFocus: ObservableObject {
+    @Published private(set) var requests = 0
+
+    func request() { requests += 1 }
+}
+
 /// The calibration controls. Small on purpose: what is being judged is on the screens
 /// behind it, so this must not become the thing being looked at.
 struct CalibrationView: View {
     @ObservedObject var model: CalibrationModel
     /// Read only, for the wallpaper drawn in the band.
     @ObservedObject var library: WallpaperLibrary
+    @ObservedObject var focus: CalibrationFocus
     var onDone: () -> Void
 
     @FocusState private var keyboardFocused: Bool
@@ -45,6 +54,7 @@ struct CalibrationView: View {
         .focusable()
         .focused($keyboardFocused)
         .onAppear { keyboardFocused = true }
+        .onChange(of: focus.requests) { keyboardFocused = true }
         .onKeyPress(.leftArrow, phases: [.down, .repeat]) { arrow($0, dx: -1) }
         .onKeyPress(.rightArrow, phases: [.down, .repeat]) { arrow($0, dx: 1) }
         .onKeyPress(.upArrow, phases: [.down, .repeat]) { arrow($0, dy: 1) }
@@ -71,7 +81,7 @@ struct CalibrationView: View {
                 StageView(
                     current: library.current, layout: model.layout,
                     selected: mode == .loading ? nil : model.selected?.uuid,
-                    onSelect: mode == .several ? { model.selectedUUID = $0 } : nil)
+                    onSelect: mode == .several ? { model.selectedUUID = $0; focus.request() } : nil)
                     .frame(width: mode == .several ? 306 : 160, height: 96)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(bandName(mode))
@@ -209,7 +219,9 @@ struct CalibrationView: View {
                         .buttonStyle(.bordered)
                         .accessibilityLabel("Slightly smaller")
                         .help("0.1% smaller (⌥↓)")
+                        // A new field per display, so text read for one is never committed to another.
                         PPIField(value: display.ppi) { model.setPPI($0) }
+                            .id(display.uuid)
                         Button { model.scaleBy(percent: 0.1) } label: {
                             Image(systemName: "plus").font(.system(size: 11, weight: .semibold))
                                 .frame(width: 30, height: 28)
