@@ -104,6 +104,9 @@ a feature arrived.
 | `apply --system <name> [--dry-run] --json` | `applied` | The same, for a macOS wallpaper looked up by name. |
 | `system list --json` | `systemWallpapers` | The macOS wallpapers on this Mac. See below. |
 | `folder list --json` | `folder` | The images in the configured folder. See below. |
+| `storage --json` | `storage` | What the drawn wallpapers and Wallspan's downloads use. See below. |
+| `storage clear-cache --json` | `storage` | Deletes drawn wallpapers nothing is using; the report plus what it freed. |
+| `storage remove-download <name> --json` | `storage` | Deletes one download Wallspan made; the report plus what was removed. |
 | `restore --json` | `restored` | Plus `skipped`, for saved displays not attached now. |
 | `agent status\|install\|uninstall --json` | `agent` | `program` is the binary the plist launches; `program` and `pid` are `null` with no plist or no running process. |
 
@@ -297,6 +300,31 @@ and its `message` names the wallpaper and points to `--system`: `system_wallpape
 These additions leave `schema` at 1. A caller feature-detects `system` in
 `version`'s `commands`.
 
+### Storage
+
+`storage` is offline and returns `{cache, downloads}`, plus fields for the command that ran:
+
+- `cache.bytes` — everything under `rendered/`, `calibrationBytes` included; `sets` counts the
+  drawn wallpapers, which the calibration folder is not one of.
+- `downloads.bytes` and `downloads.items[]` (`name`, `path`, `bytes`) — only the built-in
+  wallpapers Wallspan downloaded itself. macOS's own downloads are never counted or touched.
+- `clear-cache` adds `freedBytes`, `removedSets` and `keptSets`. It keeps any set macOS's
+  wallpaper store names for a display or a Space, the set of `status.currentImage`, and any set
+  touched in the last ten minutes. It never touches `rendered/calibration`, downloads, the
+  user's pictures or settings, and deletes nothing when it cannot read that store
+  (`wallpaper_store_unreadable`).
+- `remove-download` adds `removed` (`name`, `bytes`). It takes the entry out of the chosen
+  list, and clears a show request for it, in the same write. It refuses a wallpaper that is up
+  now (`wallpaper_in_use`), the last one of an active rotation (`last_in_rotation`) and one
+  Wallspan did not download (`not_wallspan_download`).
+
+A render, a show or a reassert holds a shared lock on `.cache.lock` until the desktop and
+`status.json` are written; both mutating commands take it exclusive and fail with `cache_busy`
+after ten seconds. A running cycler that predates the lock never takes it, so `clear-cache`
+refuses it (`cycler_outdated`) until the agent is restarted; a cycler that has it records its
+pid as `cacheLockPid` in `status.json`. These additions leave `schema` at 1. A caller
+feature-detects `storage` in `version`'s `commands`.
+
 ### Pause and next
 
 `pause` is durable state in `config.json`, not a signal — `KeepAlive` respawns the agent, and
@@ -363,6 +391,12 @@ Codes are stable; `message` is not — never parse it.
 | `system_wallpaper_not_downloaded` | a macOS wallpaper that is not on disk yet, from `apply --system` or `apply <path>.madesktop`; the user picks it once in System Settings > Wallpaper |
 | `system_wallpaper_not_found` | no macOS wallpaper has that name, from `apply --system` or `apply <path>.madesktop` |
 | `selection_unreadable` | `selection.json` exists but is not a chosen list; `select set` replaces it |
+| `cache_busy` | a render, a show or another `storage` command holds the cache; try again shortly |
+| `cycler_outdated` | the running agent predates the cache lock, so `storage clear-cache` cannot tell what it is using; restart it |
+| `wallpaper_store_unreadable` | macOS's wallpaper store could not be read, so `storage clear-cache` deleted nothing |
+| `wallpaper_in_use` | `storage remove-download` for the wallpaper that is up now |
+| `last_in_rotation` | `storage remove-download` for the only wallpaper left in an active rotation |
+| `not_wallspan_download` | `storage remove-download` for a bundled or macOS-downloaded wallpaper, or one not downloaded |
 | `internal_error` | anything else — show `message`, do not branch on it |
 
 ## Checking it

@@ -116,6 +116,8 @@ expect_envelope sets      layout list
 expect_envelope config    config show
 expect_envelope agent     agent status
 expect_envelope status    status
+expect_envelope storage   storage
+expect_fields storage "storage" cache downloads
 # Nullable keys are checked for presence, not value: `agent status` asks the real launchctl.
 expect_fields config "config show" playlistDirectory intervalSeconds shuffle recursive paused \
     imageCount configPath source selectionCount selectionError
@@ -159,6 +161,7 @@ expect_refused preview
 expect_refused _render-dynamic
 expect_refused verify-mapping
 expect_refused bogus-subcommand
+expect_refused storage bogus
 
 # Only once the redirect is proven, never assumed.
 reported="$("$BIN" config show --json 2>/dev/null \
@@ -181,6 +184,9 @@ case "$reported" in
         expect_envelope arrange   layout arrange
         expect_envelope arrange   layout arrange --revert
         expect_envelope config    config set --interval 30m
+        # No wallpaper store in the scratch home, so a clear is refused and deletes nothing.
+        expect_envelope storage   storage clear-cache
+        expect_envelope storage   storage remove-download "No Such Wallpaper"
         # The chosen list: set with a file and a built-in, then back to a folder.
         touch "$SCRATCH/chosen.png"
         mkdir -p "$SCRATCH/folder"

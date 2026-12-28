@@ -50,6 +50,9 @@ public struct CycleStatus: Codable {
     public var holding: Bool?
     /// The key of a wallpaper shown on request that is still up, nil once the rotation took over.
     public var showing: String?
+    /// The pid of a cycler that takes the cache lock, written at startup. `storage clear-cache`
+    /// refuses while the running cycler is not this one, since it would never see the lock.
+    public var cacheLockPid: Int?
     public var updatedAt: Date
 
     public init(

@@ -177,6 +177,15 @@ struct CLIRunner {
                  timeout: 10)
     }
 
+    func storage() throws -> Contract.Storage {
+        try json(Contract.Storage.self, key: "storage", ["storage"], timeout: 30)
+    }
+
+    /// Slower than a read: it waits for a render that holds the cache, up to ten seconds.
+    func clearCache() throws -> Contract.Storage {
+        try json(Contract.Storage.self, key: "storage", ["storage", "clear-cache"], timeout: 30)
+    }
+
     func selection() throws -> Contract.Selection {
         try json(Contract.Selection.self, key: "selection", ["select", "show"], timeout: 10)
     }

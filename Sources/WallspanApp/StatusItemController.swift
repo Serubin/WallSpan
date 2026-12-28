@@ -80,6 +80,7 @@ final class StatusItemController: NSObject, NSMenuDelegate {
             self?.wallpapersItem?.title = self?.library.menuTitle ?? ""
         }
         library.onRefresh = { [weak self] in self?.refresh() }
+        library.onStorageChange = { [weak self] in self?.publishStorage() }
         library.onLookAgain = { [weak self] in self?.lookAgain() }
         library.upgradeCommands = { [weak self] in self?.currentOffer()?.commands ?? [] }
         wireSettings()
@@ -94,7 +95,10 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         settings.onAppear = { [weak self] in
             self?.detectInstalled(force: false)
             self?.publishSettings()
+            self?.library.refreshStorage()
         }
+        settings.clearCache = { [weak self] in self?.library.clearCache() }
+        settings.restartWallspan = { [weak self] in self?.library.restartWallspan() }
         settings.chooseFolder = { [weak self] in self?.chooseFolder() }
         settings.toggleLoginItem = { [weak self] in self?.toggleLoginItem() }
         settings.toggleAutomaticUpdates = { [weak self] in self?.toggleAutomaticUpdates() }
@@ -146,6 +150,30 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         settings.bezelsNotCalibrated = displays.count > 1 && layout?.calibrated == false
         settings.singleDisplay = displays.count < 2
         settings.switchCopyTooltip = switchCopyTooltip()
+        publishStorage()
+    }
+
+    /// The storage row, which the library keeps current; hidden until a CLI is known.
+    private func publishStorage() {
+        guard resolution != nil else {
+            settings.storage = nil
+            return
+        }
+        switch library.storageState {
+        case .unsupported: settings.storage = .unsupported
+        case .loading: settings.storage = .loading
+        case .failed(let why): settings.storage = .failed(why)
+        case .loaded(let storage):
+            settings.storage = .loaded(
+                cacheBytes: storage.cache.bytes, downloadBytes: storage.downloads.bytes)
+        }
+        settings.clearingCache = library.clearingCache
+        switch library.storageNote {
+        case .info(let text): settings.storageNote = .info(text)
+        case .failure(let text): settings.storageNote = .failure(text)
+        case .needsRestart: settings.storageNote = .needsRestart
+        case nil: settings.storageNote = nil
+        }
     }
 
     // MARK: - talking to the CLI

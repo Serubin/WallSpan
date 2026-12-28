@@ -42,6 +42,9 @@ enum WallpaperChoice {
         /// Nil for a still, and for a dynamic wallpaper from a CLI that does not say.
         var follows: Follows?
         var isDynamic = false
+        /// Where the file on disk came from (`bundled`, `macos`, `wallspan`); nil for a folder
+        /// image, an older CLI, and a wallpaper not downloaded.
+        var source: String?
         var thumbnailPath: String?
         /// The wallpaper's own file, decoded at preview size when there is no thumbnail.
         var filePath: String?
@@ -123,7 +126,8 @@ enum WallpaperChoice {
             var tile = Tile(
                 id: "system:\(group.name)", name: group.name, section: dynamic ? .dynamic : .still,
                 availability: .ready, follows: Follows(rawValue: winner.follows ?? ""),
-                isDynamic: dynamic, thumbnailPath: winner.thumbnailPath,
+                isDynamic: dynamic, source: winner.local ? winner.source : nil,
+                thumbnailPath: winner.thumbnailPath,
                 filePath: winner.local ? winner.path : nil,
                 argument: "system:\(group.name)", canTick: true)
 
@@ -283,6 +287,10 @@ enum WallpaperChoice {
         var folderImages: [String] = []
         var tiles: [Tile] = []
         var cycling = Cycling()
+        /// The CLI has `storage`; without it nothing can be removed or cleared.
+        var hasStorage = false
+        /// The tile id of what is up now, as `currentID(showing:currentImage:tiles:)` reads it.
+        var currentID: String?
 
         var listInUse: Bool { selection.map { $0.active && !$0.entries.isEmpty } ?? false }
         var includeFolder: Bool { listInUse && selection?.includeFolder == true }
@@ -422,6 +430,8 @@ enum WallpaperChoice {
         /// Completes "couldn't …".
         var does: String
         var done: String?
+        /// The tile id the step moves the cycler off; the next step waits until it has.
+        var leaves: String?
     }
 
     struct RotationEdit: Equatable {
@@ -652,6 +662,50 @@ enum WallpaperChoice {
         }?.flag
     }
 
+    // MARK: - removing a download
+
+    static let upNowHint = "It's up now. Show another wallpaper first."
+
+    /// Remove is offered for a built-in Wallspan downloaded itself, and never for macOS's own
+    /// copy, a bundled one or a folder image.
+    static func canRemove(_ tile: Tile, _ s: Situation) -> Bool {
+        s.hasStorage && tile.source == "wallspan" && tile.availability == .ready
+            && tile.id.hasPrefix("system:")
+    }
+
+    /// Why Remove is off for a tile that offers it; nil when it can run.
+    static func removeBlock(_ tile: Tile, _ s: Situation) -> String? {
+        if let why = tickBlock(tile, s) { return why }
+        if s.currentID == tile.id, !nextEnabled(s) { return upNowHint }
+        return nil
+    }
+
+    /// What up now means for the order of steps: Wallspan first moves on, then the file goes.
+    static func remove(_ tile: Tile, _ s: Situation) -> Decision {
+        guard canRemove(tile, s) else { return .blocked("") }
+        if let why = removeBlock(tile, s) { return .blocked(why) }
+        var steps: [Step] = []
+        if s.currentID == tile.id {
+            steps.append(Step(
+                arguments: ["next"], does: "move on from \(tile.name)", done: nil, leaves: tile.id))
+        }
+        steps.append(Step(
+            arguments: ["storage", "remove-download", tile.name], does: "remove \(tile.name)",
+            done: nil))
+        return .run(Change(steps: steps, shows: nil, rotationEdit: nil))
+    }
+
+    static func removeConfirmation(
+        _ tile: Tile, _ s: Situation, bytes: Int?
+    ) -> (title: String, message: String) {
+        var parts: [String] = []
+        if let bytes { parts.append("This frees \(megabytes(bytes)) MB.") }
+        parts.append("You can download it again from Apple at any time.")
+        if isInRotation(tile.id, s) { parts.append("It is taken out of the rotation.") }
+        if s.currentID == tile.id { parts.append("Wallspan moves on to the next wallpaper first.") }
+        return ("Remove “\(tile.name)”?", parts.joined(separator: " "))
+    }
+
     static func nextEnabled(_ s: Situation) -> Bool {
         s.canShow && s.cycling.wallspanOn && rotation(s).count > 1
     }
@@ -706,7 +760,9 @@ enum WallpaperChoice {
 
     /// The tile id of what is on screen: what `show` put up, else the one whose file
     /// `currentImage` names.
-    static func currentID(showing: String?, currentImage: String?, tiles: [Tile]) -> String? {
+    static func currentID(
+        showing: String?, currentImage: String?, currentEntry: String? = nil, tiles: [Tile]
+    ) -> String? {
         if let showing, !showing.isEmpty {
             if showing.hasPrefix("file:") {
                 return "file:\(normalized(String(showing.dropFirst(5))))"
@@ -715,7 +771,10 @@ enum WallpaperChoice {
         }
         guard let currentImage, currentImage.hasPrefix("/") else { return nil }
         let path = normalized(currentImage)
-        return tiles.first { $0.filePath.map(normalized) == path }?.id
+        if let found = tiles.first(where: { $0.filePath.map(normalized) == path }) { return found.id }
+        // A built-in whose file the tiles do not list yet is still named by the entry.
+        if let currentEntry, currentEntry.hasPrefix("system:") { return currentEntry }
+        return nil
     }
 
     // MARK: - what a tile offers
@@ -725,10 +784,12 @@ enum WallpaperChoice {
         var tick: Bool
         var download: Bool
         var cancel: Bool
+        var remove = false
     }
 
-    /// The actions VoiceOver and the context menu may offer for a tile.
-    static func tileActions(_ tile: Tile, downloadBusy: Bool) -> TileActions {
+    /// The actions VoiceOver and the context menu may offer for a tile; `canRemove` is
+    /// `WallpaperChoice.canRemove` for it.
+    static func tileActions(_ tile: Tile, downloadBusy: Bool, canRemove: Bool = false) -> TileActions {
         var offered = false
         switch tile.download {
         case .offered, .failed: offered = true
@@ -737,7 +798,8 @@ enum WallpaperChoice {
         let ready = tile.availability == .ready
         return TileActions(
             show: ready, tick: ready && tile.canTick,
-            download: offered && !downloadBusy, cancel: tile.download == .inProgress)
+            download: offered && !downloadBusy, cancel: tile.download == .inProgress,
+            remove: canRemove)
     }
 
     // MARK: - what a tile shows over its picture
@@ -787,8 +849,10 @@ enum WallpaperChoice {
     }
 
     /// True once what is on screen is no longer `id`.
-    static func hasLeft(_ id: String, showing: String?, currentImage: String?, tiles: [Tile]) -> Bool {
-        currentID(showing: showing, currentImage: currentImage, tiles: tiles) != id
+    static func hasLeft(
+        _ id: String, showing: String?, currentImage: String?, currentEntry: String? = nil, tiles: [Tile]
+    ) -> Bool {
+        currentID(showing: showing, currentImage: currentImage, currentEntry: currentEntry, tiles: tiles) != id
     }
 
     // MARK: - the stage

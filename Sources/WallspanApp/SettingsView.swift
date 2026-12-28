@@ -42,6 +42,7 @@ struct SettingsView: View {
                     }
                     footer
                 }
+                storageCard
             }
             .padding(22)
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -134,10 +135,53 @@ struct SettingsView: View {
                 }
                 Spacer()
                 Button("Calibrate…") { settings.showCalibration() }
-                    .help(settings.singleDisplay
-                          ? "Needs two or more displays to measure a bezel gap."
-                          : "Line the picture up across the bezels.")
+                    .help(SettingsModel.calibrateHelp(singleDisplay: settings.singleDisplay))
             }
+        }
+    }
+
+    /// The cache and the downloads as two lines, with the one button that only touches the cache.
+    @ViewBuilder private var storageCard: some View {
+        if let storage = settings.storage {
+            card {
+                VStack(spacing: 0) {
+                    HStack(alignment: .top, spacing: 12) {
+                        VStack(alignment: .leading, spacing: 4) {
+                            ForEach(Array(SettingsModel.storageLines(storage).enumerated()), id: \.offset) {
+                                _, line in Text(line)
+                            }
+                            if case .loaded = storage {
+                                Text("Clear Cache leaves your downloads alone.")
+                                    .font(.caption).foregroundStyle(.secondary)
+                            }
+                            storageNote
+                        }
+                        Spacer()
+                        Button(settings.clearingCache ? "Clearing…" : "Clear Cache") {
+                            settings.clearCache()
+                        }
+                        .disabled(!settings.canClearCache)
+                        .help(SettingsModel.storageHelp)
+                    }
+                    .padding(.horizontal, 16).padding(.vertical, 12)
+                }
+            }
+            .accessibilityElement(children: .contain)
+            .accessibilityLabel("Storage")
+        }
+    }
+
+    @ViewBuilder private var storageNote: some View {
+        switch settings.storageNote {
+        case .info(let text): Text(text).font(.caption).foregroundStyle(.secondary)
+        case .failure(let text): Text(text).font(.caption).foregroundStyle(.red)
+        case .needsRestart:
+            HStack(spacing: 8) {
+                Text(SettingsModel.restartToClear).font(.caption).foregroundStyle(.red)
+                Button("Restart Wallspan") { settings.restartWallspan() }
+                    .controlSize(.small)
+            }
+        case nil: EmptyView()
         }
     }
 

@@ -74,7 +74,8 @@ reboots; one wallpaper stays up and still follows you to every desktop.
 **Enable Wallspan** installs a LaunchAgent that keeps running after you quit the app
 and across logins. **Open Wallspan at login** is separate and only brings the menu bar item
 back. It is in **Settings**, the last entry in the window's side list, along with the
-folder, updates, the usage ping, the command line tool, displays and **About Wallspan**.
+folder, updates, the usage ping, the command line tool, displays, **Storage** and
+**About Wallspan**. **Calibrate…**, the entry directly above it, opens calibration.
 
 ### Wallpapers window
 
@@ -103,6 +104,15 @@ that jumps to a category and follows the one in view.
   partial file. One download runs at a time, and closing the window does not stop it; the
   menu reads **Choose Wallpapers — Downloading 42%** meanwhile. See [Downloading built-in
   wallpapers](#downloading-built-in-wallpapers).
+- **Remove Download…** is in the context menu of a built-in that Wallspan downloaded (and
+  VoiceOver has the same action). It says how much it frees, asks first, and says you can
+  download it again from Apple at any time; the tile then offers **Download** again. It is
+  never on offer for a picture in your own folder, a bundled wallpaper or a file macOS
+  downloaded. If the wallpaper is in the rotation it is taken out; if it is up now Wallspan
+  moves on to the next one first, and with nothing to move on to the item is off with
+  "It's up now. Show another wallpaper first." The last wallpaper of the rotation cannot
+  be removed. If macOS also holds a copy, the tile shows that copy as downloaded and offers
+  no Remove. Needs a `wallspan` with `storage`.
 - Built-ins that are not downloaded and cannot be offered, because Apple's catalogue is
   missing on this Mac or does not list them, cannot be shown. Pick each one once in System
   Settings > Wallpaper (the window links to it) and it becomes available.
@@ -118,6 +128,19 @@ that jumps to a category and follows the one in view.
 - The window needs a `wallspan` with `show`. With an older one on your PATH it opens with a
   banner saying so, offers the upgrade commands, and leaves everything switched off. After
   upgrading in place, an agent started before the upgrade is restarted on your next click.
+
+### Storage and Clear Cache
+
+**Settings > Storage** shows two figures: **Drawn wallpapers**, the cache of pictures Wallspan
+renders for your displays, and **Downloads**, the built-ins Wallspan downloaded. **Clear
+Cache** deletes drawn wallpapers that nothing is showing and then updates the first figure.
+The next wallpaper change simply draws again. It never touches your downloads, your pictures,
+your settings or the calibration images, and it keeps every drawn wallpaper macOS has on any
+display or Space, including Spaces that are not in front, and anything drawn in the last ten
+minutes. If it cannot read macOS's wallpaper store it deletes nothing. It waits for a render
+that is running, up to ten seconds. After an upgrade, an agent started before it is refused
+(**Restart Wallspan to clear the cache**, with a button that restarts it); so is an agent
+whose `status.json` was last written by an older `wallspan`.
 
 ## Calibrating your displays
 
@@ -360,6 +383,21 @@ wallspan restore                                    # when you are done
 ```
 
 Turn Rotate off first, or the next change replaces the pattern.
+
+### Storage from the command line
+
+```sh
+wallspan storage                                    # drawn wallpapers and downloads, in bytes
+wallspan storage clear-cache                        # delete drawn wallpapers nothing shows
+wallspan storage remove-download "Sonoma"           # delete one download Wallspan made
+```
+
+`remove-download` takes the wallpaper out of the chosen list and drops a pending show of it
+in the same write. It refuses one that is up now (`wallpaper_in_use`), the last one of an
+active rotation (`last_in_rotation`), and anything not downloaded by Wallspan
+(`not_wallspan_download`). Both mutating commands refuse a path that is a symlink or leaves
+`~/Library/Application Support/wallspan`. The output and error codes are in the
+[JSON contract](docs/cli-json-contract.md).
 
 ## How the app finds the CLI
 

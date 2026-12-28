@@ -39,6 +39,18 @@ public enum JSONOutput {
         case systemWallpaperNotFound = "system_wallpaper_not_found"
         /// `selection.json` exists but is not a chosen list; it is left as it is.
         case selectionUnreadable = "selection_unreadable"
+        /// A render or another storage command holds the cache; try again shortly.
+        case cacheBusy = "cache_busy"
+        /// The running cycler predates the cache lock, so a clear cannot tell what it is using.
+        case cyclerOutdated = "cycler_outdated"
+        /// macOS's wallpaper store could not be read, so nothing was deleted.
+        case wallpaperStoreUnreadable = "wallpaper_store_unreadable"
+        /// The wallpaper is up now and cannot be removed.
+        case wallpaperInUse = "wallpaper_in_use"
+        /// Removing it would leave the chosen rotation with nothing to show.
+        case lastInRotation = "last_in_rotation"
+        /// The wallpaper is not a file Wallspan downloaded.
+        case notWallspanDownload = "not_wallspan_download"
         case internalError = "internal_error"
     }
 
