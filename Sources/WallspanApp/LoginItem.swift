@@ -4,9 +4,9 @@
 import Foundation
 import ServiceManagement
 
-/// Whether the *app* reopens at login — not whether wallpapers keep cycling, which is the
-/// LaunchAgent and survives quitting. Conflating them is why "I quit Wallspan and my
-/// wallpaper still changed" reads as a bug, so the menu keeps two switches.
+/// Whether the *app* reopens at login — not whether Wallspan is on, which is the LaunchAgent
+/// and survives quitting. Conflating them is why "I quit Wallspan and my wallpaper still
+/// changed" reads as a bug, so the menu's Wallspan and Settings' login switch stay separate.
 enum LoginItem {
     enum State {
         case on

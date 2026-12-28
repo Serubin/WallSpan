@@ -53,7 +53,7 @@ brew tap serubin/tap
 brew install wallspan@beta
 ```
 
-Upgrading or switching casks turns cycling off, so choose **Enable Cycling** again after.
+Upgrading or switching casks turns Wallspan off, so choose **Enable Wallspan** again after.
 
 Without Homebrew, grab `Wallspan-<version>.zip` from the latest prerelease on the
 [releases page](../../releases).
@@ -62,21 +62,23 @@ Without Homebrew, grab `Wallspan-<version>.zip` from the latest prerelease on th
 
 Wallspan lives in the menu bar.
 
-1. **Choose Folder…** - pick a folder of images. Avoid Desktop, Documents and Downloads:
-   the background agent can't ask for permission there, so it fails quietly.
-2. **Change Every** - 5 minutes to a day.
-3. **Enable Cycling**.
+1. **Choose Wallpapers…** - in the window, **Choose Folder…** picks a folder of images.
+   Avoid Desktop, Documents and Downloads: the background agent can't ask for permission
+   there, so it fails quietly.
+2. **Enable Wallspan**.
+3. **Rotate** and **Change Every** (5 minutes to a day) are in the menu and in the window.
 
-**Next Wallpaper** changes it now. **Pause Cycling** stops the schedule, and stays paused
-across reboots.
+**Next Wallpaper** changes it now. **Rotate** off stops the schedule, and stays off across
+reboots; one wallpaper stays up and still follows you to every desktop.
 
-**Enable Cycling** installs a LaunchAgent that keeps running after you quit the app and
-across logins. **Open Wallspan at Login** is separate and only brings the menu bar item
-back.
+**Enable Wallspan** installs a LaunchAgent that keeps running after you quit the app
+and across logins. **Open Wallspan at login** is separate and only brings the menu bar item
+back. It is in **Settings**, the last entry in the window's side list, along with the
+folder, updates, the usage ping, the command line tool, displays and **About Wallspan**.
 
 ### Wallpapers window
 
-**Wallpapers…** opens a window with your displays on top, drawn as they sit on your desk
+**Choose Wallpapers…** opens a window with your displays on top, drawn as they sit on your desk
 with the current wallpaper across them, and the controls beside them: **Enable Wallspan** and
 **Rotate** switches, the **Change every** interval and **Next Wallpaper**. Below them the
 rotation strip lists what the cycler walks, in order, with the one up now ringed. Below that,
@@ -99,7 +101,7 @@ that jumps to a category and follows the one in view.
   button on its preview. It asks first ("About N MB from Apple"), then the same preview shows
   progress and a **Cancel** button. Cancelling or failing offers it again and leaves no
   partial file. One download runs at a time, and closing the window does not stop it; the
-  menu reads **Wallpapers — Downloading 42%** meanwhile. See [Downloading built-in
+  menu reads **Choose Wallpapers — Downloading 42%** meanwhile. See [Downloading built-in
   wallpapers](#downloading-built-in-wallpapers).
 - Built-ins that are not downloaded and cannot be offered, because Apple's catalogue is
   missing on this Mac or does not list them, cannot be shown. Pick each one once in System
@@ -123,7 +125,7 @@ macOS places displays edge to edge, with no way to describe the bezels between t
 spanned image breaks across each seam. wallspan models each panel in millimetres, so the
 part of the image behind a bezel is hidden, not squeezed into view.
 
-**Displays ▸ Calibrate…** draws a test pattern over every screen without touching your
+**Calibrate…** in Settings draws a test pattern over every screen without touching your
 wallpaper. Line up the long diagonals across each bezel:
 
 - **Position** - arrow keys, or drag a screen. Diagonals stepping **down-right** across a
@@ -144,7 +146,7 @@ reported diagonal, which EDID rounding barely moves, and forces square pixels. T
 removes the non-square error without asking.
 
 A size wrong by the same proportion on both axes looks consistent, so only your eye can
-catch it - that's what Panel scale is for. A ⚠︎ in the **Displays** submenu means a stored
+catch it - that's what Panel scale is for. A ⚠︎ beside a display in Settings means a stored
 size still implies non-square pixels. Set both axes with `wallspan layout size`.
 
 ## The command line
@@ -197,7 +199,7 @@ cycler is rotating or paused, and it follows you to every desktop. The list and 
 left alone. `wallspan show --clear` drops the request.
 
 The list is stored in `selection.json`, beside `config.json`. A wallspan older than this
-ignores it and cycles the folder, so the app's own Pause button cannot wipe your choice.
+ignores it and cycles the folder, so the app's own Rotate switch cannot wipe your choice.
 
 ### Dynamic wallpapers
 
@@ -308,7 +310,7 @@ wallspan agent install
 wallspan agent uninstall
 ```
 
-Enable Cycling runs `agent install --binary` with the `wallspan` the app is using, while
+Turning Wallspan on runs `agent install --binary` with the `wallspan` the app is using, while
 plain `agent install` copies the CLI into `~/.local/bin`.
 
 Settings live in `~/Library/Application Support/wallspan/config.json`, and a running agent
@@ -357,7 +359,7 @@ wallspan verify-mapping <image|directory>           # check the rendered output
 wallspan restore                                    # when you are done
 ```
 
-Pause cycling first, or the next change replaces the pattern.
+Turn Rotate off first, or the next change replaces the pattern.
 
 ## How the app finds the CLI
 
@@ -366,15 +368,15 @@ and falls back to the copy in its bundle if that one is missing or speaks a cont
 version the app doesn't understand. The [JSON contract](docs/cli-json-contract.md)
 between them is versioned.
 
-**About Wallspan…** shows which copy is in use and why.
+**About Wallspan** in Settings shows which copy is in use and why.
 `defaults write net.serubin.wallspan.app PreferBundledCLI -bool true` pins it to the
-bundled one. **Install CLI…** symlinks the bundled CLI into `~/.local/bin` when no other
+bundled one. **Install CLI…** in Settings symlinks the bundled CLI into `~/.local/bin` when no other
 `wallspan` is installed.
 
 ## Checking for updates
 
-Off until you turn on **Check for Updates Automatically**, or choose **Check for
-Updates…**. A check is one unauthenticated request, and automatic ones run at most once a
+Off until you turn on **Check for updates automatically** in Settings, or choose **Check for
+Updates…** there. A check is one unauthenticated request, and automatic ones run at most once a
 day:
 
 ```
@@ -394,7 +396,7 @@ or at `brew upgrade` if Homebrew installed it. A failed automatic check stays si
 
 The menu bar app tells the project's own Plausible server that it was running today. It
 exists to answer whether anyone uses this, and it is the only thing sent without you asking.
-Turn off **Send Daily Usage Ping** in the menu to stop it. The first launch sends nothing, so
+Turn off **Send a daily usage ping** in Settings to stop it. The first launch sends nothing, so
 you have until the next day to do that.
 
 It is one `POST` a local day to `https://analytics.serubin.net/api/event`, with the same

@@ -9,6 +9,8 @@ import SwiftUI
 /// `WallpaperLibrary` and `WallpaperChoice` decide; it holds no rules of its own.
 struct WallpaperView: View {
     @ObservedObject var library: WallpaperLibrary
+    @ObservedObject var route: WindowRoute
+    @ObservedObject var settings: SettingsModel
     var onClose: () -> Void
 
     @FocusState private var focus: String?
@@ -17,6 +19,8 @@ struct WallpaperView: View {
     @State private var contentBottom: CGFloat = .infinity
     @State private var contentTop: CGFloat = -.infinity
     @State private var holdUntil = Date.distantPast
+    /// A category picked from Settings, scrolled to once the page is back on screen.
+    @State private var pendingJump: WallpaperChoice.Section?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private static let tileWidth: CGFloat = 176
@@ -36,7 +40,11 @@ struct WallpaperView: View {
             HStack(spacing: 0) {
                 sideList
                 Divider()
-                page
+                if route.page == .settings {
+                    SettingsView(settings: settings)
+                } else {
+                    page
+                }
             }
         }
         .frame(minWidth: 760, minHeight: 640)
@@ -161,14 +169,31 @@ struct WallpaperView: View {
                     .contentShape(Rectangle())
                     .background(
                         RoundedRectangle(cornerRadius: 6)
-                            .fill(activeSection == section ? Color.accentColor.opacity(0.22) : .clear))
+                            .fill(route.page == .browse && activeSection == section
+                                  ? Color.accentColor.opacity(0.22) : .clear))
                 }
                 .buttonStyle(.plain)
                 .disabled(!presentSections.contains(section))
                 .accessibilityLabel("\(title(section)), \(count(section))")
-                .accessibilityAddTraits(activeSection == section ? .isSelected : [])
+                .accessibilityAddTraits(
+                    route.page == .browse && activeSection == section ? .isSelected : [])
             }
             Spacer()
+            Divider()
+            Button { route.page = .settings } label: {
+                HStack {
+                    Text("Settings")
+                    Spacer()
+                }
+                .padding(.horizontal, 10).padding(.vertical, 6)
+                .contentShape(Rectangle())
+                .background(
+                    RoundedRectangle(cornerRadius: 6)
+                        .fill(route.page == .settings ? Color.accentColor.opacity(0.22) : .clear))
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Settings")
+            .accessibilityAddTraits(route.page == .settings ? .isSelected : [])
         }
         .padding(10)
         .frame(width: Self.sideWidth)
@@ -190,7 +215,13 @@ struct WallpaperView: View {
     }
 
     private func jump(_ section: WallpaperChoice.Section) {
-        guard presentSections.contains(section), let proxy = scrollProxy else { return }
+        guard presentSections.contains(section) else { return }
+        if route.page == .settings {
+            pendingJump = section
+            route.page = .browse
+            return
+        }
+        guard let proxy = scrollProxy else { return }
         holdUntil = Date().addingTimeInterval(0.7)
         activeSection = section
         if reduceMotion {
@@ -221,7 +252,13 @@ struct WallpaperView: View {
             ScrollViewReader { scroll in
                 ScrollView {
                     content(columns: Self.columns(for: size.size.width), scroll: scroll)
-                        .onAppear { scrollProxy = scroll }
+                        .onAppear {
+                            scrollProxy = scroll
+                            if let section = pendingJump {
+                                pendingJump = nil
+                                DispatchQueue.main.async { jump(section) }
+                            }
+                        }
                 }
                 .coordinateSpace(name: "page")
                 .onPreferenceChange(SectionTops.self) { tops in

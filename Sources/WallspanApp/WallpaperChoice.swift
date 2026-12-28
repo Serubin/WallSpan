@@ -848,10 +848,10 @@ enum WallpaperChoice {
     // MARK: - menu
 
     static func menuTitle(fraction: Double?, verifying: Bool) -> String {
-        guard let fraction else { return "Wallpapers…" }
+        guard let fraction else { return "Choose Wallpapers…" }
         return verifying
-            ? "Wallpapers — Verifying"
-            : "Wallpapers — Downloading \(percent(fraction))%"
+            ? "Choose Wallpapers — Verifying"
+            : "Choose Wallpapers — Downloading \(percent(fraction))%"
     }
 
     static func percent(_ fraction: Double) -> Int { Int((fraction * 100).rounded(.down)) }

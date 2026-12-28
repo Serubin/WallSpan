@@ -56,7 +56,7 @@ enum CommandLineTool {
         }
     }
 
-    /// Whether the destination is actually on PATH, so the menu can say so rather than
+    /// Whether the destination is actually on PATH, so Settings can say so rather than
     /// leaving someone to wonder why `wallspan` still is not found.
     static func isOnPath() -> Bool {
         // The app's own PATH comes from launchd and is nearly empty, so a negative there
@@ -199,5 +199,61 @@ enum CommandLineTool {
     static func sameBinary(_ a: URL, _ b: URL) -> Bool {
         a.resolvingSymlinksInPath().standardizedFileURL
             == b.resolvingSymlinksInPath().standardizedFileURL
+    }
+
+    /// What Settings says about the `wallspan` a terminal would run.
+    struct SettingsRow: Equatable {
+        var title: String
+        var detail: [String]
+    }
+
+    static func settingsRow(
+        installed: Installed?, resolution: BinaryResolver.Resolution?,
+        unusedReason: String?, preferBundled: Bool
+    ) -> SettingsRow {
+        guard let installed else { return SettingsRow(title: "Not installed", detail: []) }
+
+        let title: String
+        if installed.notWallspan {
+            title = installed.pathStatus == .notOnPath
+                ? "Another wallspan Is Installed" : "Another wallspan Is on PATH"
+        } else {
+            switch installed.origin {
+            case .homebrewFormula, .homebrewCask: title = "Installed by Homebrew"
+            case .otherWallspanApp: title = "Linked to Another Wallspan"
+            case .linkedByInstallCLI, .linkedToThisApp, .elsewhere: title = "Installed"
+            }
+        }
+
+        var lines = [installed.url.path]
+        switch installed.origin {
+        case .linkedByInstallCLI:
+            lines.append("Linked by Wallspan, so it updates with the app.")
+        case .linkedToThisApp:
+            lines.append("Linked to this copy of Wallspan, so it updates with the app.")
+        case .homebrewFormula:
+            lines.append("Installed by Homebrew's formula. `brew upgrade wallspan` updates it.")
+        case .homebrewCask:
+            lines.append("Linked by Homebrew's cask, so it updates with the cask's app.")
+        case .otherWallspanApp(let app):
+            lines.append("Linked to \(app.path), so it updates with that copy, not this one.")
+        case .elsewhere:
+            lines.append("Installed outside Wallspan, so Wallspan will not replace it.")
+        }
+        // The login shell is not asked under PreferBundledCLI, so there is nothing to say.
+        if !preferBundled {
+            switch installed.pathStatus {
+            case .first:
+                lines.append("A terminal runs this one.")
+            case .shadowedBy(let other):
+                lines.append("A terminal runs \(other.path) before it.")
+            case .notOnPath:
+                lines.append("Not on your PATH, so a terminal will not find it by name.")
+            }
+        }
+        if let resolution, let reason = unusedReason {
+            lines.append("This app runs \(resolution.url.path) instead: \(reason).")
+        }
+        return SettingsRow(title: title, detail: lines)
     }
 }
