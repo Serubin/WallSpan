@@ -7,7 +7,7 @@ import XCTest
 @testable import WallspanApp
 
 /// The arrow keys must act on the display just clicked, also when the PPI field had focus.
-final class CalibrationFocusTests: XCTestCase {
+final class CalibrationFocusTests: TimeLimitedTestCase {
     private typealias Fixtures = CalibrationFixtures
 
     private var stub: CalibrationStub!

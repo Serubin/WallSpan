@@ -5,7 +5,7 @@ import AppKit
 import XCTest
 @testable import WallspanApp
 
-final class OverlayClickTests: XCTestCase {
+final class OverlayClickTests: TimeLimitedTestCase {
     private typealias Fixtures = CalibrationFixtures
 
     private static let specs = [Fixtures.wide, Fixtures.portrait, Fixtures.small]
@@ -53,13 +53,14 @@ final class OverlayClickTests: XCTestCase {
 
     private func click(_ uuid: String, jitter: CGFloat = 0) {
         let window = windows[uuid]!
-        window.sendEvent(Fixtures.mouse(.leftMouseDown, at: center, in: window))
+        var rest: [NSEvent] = []
         if jitter != 0 {
-            window.sendEvent(Fixtures.mouse(
+            rest.append(Fixtures.mouse(
                 .leftMouseDragged, at: NSPoint(x: center.x + jitter, y: center.y), in: window))
         }
-        Fixtures.pause(0.05)
-        window.sendEvent(Fixtures.mouse(.leftMouseUp, at: center, in: window))
+        rest.append(Fixtures.mouse(.leftMouseUp, at: center, in: window))
+        Fixtures.press(Fixtures.mouse(.leftMouseDown, at: center, in: window), then: rest,
+                       in: window)
         Fixtures.pause(0.3)
     }
 
@@ -106,14 +107,14 @@ final class OverlayClickTests: XCTestCase {
 
     func testARealDragStillSendsOneNudge() {
         let window = windows["PORT"]!
-        window.sendEvent(Fixtures.mouse(.leftMouseDown, at: center, in: window))
-        for step in stride(from: 5, through: 20, by: 5) {
-            window.sendEvent(Fixtures.mouse(
-                .leftMouseDragged, at: NSPoint(x: center.x + CGFloat(step), y: center.y), in: window))
-            Fixtures.pause(0.02)
+        var rest = stride(from: 5, through: 20, by: 5).map {
+            Fixtures.mouse(.leftMouseDragged, at: NSPoint(x: center.x + CGFloat($0), y: center.y),
+                           in: window)
         }
-        window.sendEvent(Fixtures.mouse(.leftMouseUp, at: NSPoint(x: center.x + 20, y: center.y),
-                                        in: window))
+        rest.append(Fixtures.mouse(.leftMouseUp, at: NSPoint(x: center.x + 20, y: center.y),
+                                   in: window))
+        Fixtures.press(Fixtures.mouse(.leftMouseDown, at: center, in: window), then: rest,
+                       in: window)
         assertSelected("PORT")
         XCTAssertTrue(Fixtures.wait { nudges().count == 1 }, "the drag was never sent")
         XCTAssertTrue(nudges()[0].hasPrefix("layout nudge PORT "), nudges()[0])

@@ -10,7 +10,7 @@ import XCTest
 /// never made key. `NSWindow.sendEvent` injects after the WindowServer, so this shows that
 /// the hosting view takes the click and that no panel sits on the band's drag view, not what
 /// a real press from another app does.
-final class StageTitledWindowClickTests: XCTestCase {
+final class StageTitledWindowClickTests: TimeLimitedTestCase {
     private typealias Fixtures = CalibrationFixtures
 
     private final class Frame { var value: CGRect = .zero }

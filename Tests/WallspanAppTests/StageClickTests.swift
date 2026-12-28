@@ -67,12 +67,48 @@ enum CalibrationFixtures {
             pressure: type == .leftMouseUp ? 0 : 1)!
     }
 
-    /// Down, a beat, then up, through `NSWindow.sendEvent`, and a beat after so two clicks
-    /// are never paired into a double click.
+    /// Sends `down`, then `rest` a beat apart. If `sendEvent` is still blocked after `patience`
+    /// (a tracking mouseDown), `rest` is queued from another thread and the leftovers delivered.
+    static func press(
+        _ down: NSEvent, then rest: [NSEvent], in window: NSWindow, patience: TimeInterval = 0.5
+    ) {
+        let app = NSApp!
+        let ours = Set(rest.map(\.eventNumber))
+        let lock = NSLock()
+        var returned = false
+        var queued = false
+        DispatchQueue.global().asyncAfter(deadline: .now() + patience) {
+            lock.lock()
+            defer { lock.unlock() }
+            guard !returned else { return }
+            queued = true
+            for event in rest { app.postEvent(event, atStart: false) }
+        }
+        window.sendEvent(down)
+        lock.lock()
+        returned = true
+        let wasQueued = queued
+        lock.unlock()
+
+        guard wasQueued else {
+            for (index, event) in rest.enumerated() {
+                pause(index == 0 ? 0.05 : 0.02)
+                window.sendEvent(event)
+            }
+            return
+        }
+        while let event = app.nextEvent(
+            matching: [.leftMouseDragged, .leftMouseUp], until: .distantPast,
+            inMode: .default, dequeue: true) {
+            if ours.contains(event.eventNumber) { window.sendEvent(event) }
+        }
+    }
+
+    /// Down, a beat, then up, and a beat after so two clicks are never paired into a double
+    /// click.
     static func click(at point: NSPoint, in window: NSWindow) {
-        window.sendEvent(mouse(.leftMouseDown, at: point, in: window))
-        pause(0.05)
-        window.sendEvent(mouse(.leftMouseUp, at: point, in: window))
+        press(mouse(.leftMouseDown, at: point, in: window),
+              then: [mouse(.leftMouseUp, at: point, in: window)], in: window)
         pause(0.2)
     }
 
@@ -145,7 +181,7 @@ enum StageGeometry {
     }
 }
 
-final class StageClickTests: XCTestCase {
+final class StageClickTests: TimeLimitedTestCase {
     private var window: NSWindow!
 
     override func tearDown() {
