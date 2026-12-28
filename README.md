@@ -183,6 +183,13 @@ path to an image, and the two mix. A file whose name starts with `system:` is wr
 `wallspan folder list` prints the images in your configured folder that `cycle` would walk,
 which are the ones a chosen list can take from it.
 
+`wallspan select set <entry>... --with-folder` rotates the whole folder together with the
+entries you name, including images added to the folder later; `--without-folder` turns it off.
+
+`wallspan show <entry>` puts one wallpaper up now, within about five seconds, whether the
+cycler is rotating or paused, and it follows you to every desktop. The list and the pause are
+left alone. `wallspan show --clear` drops the request.
+
 The list is stored in `selection.json`, beside `config.json`. A wallspan older than this
 ignores it and cycles the folder, so the app's own Pause button cannot wipe your choice.
 

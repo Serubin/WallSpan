@@ -252,6 +252,10 @@ extension Contract {
         /// Chosen wallpapers the last advance or hold check could not use. Empty when none,
         /// and while nothing is running.
         public var skipped: [CycleStatus.Skipped]
+        /// The key of a wallpaper shown on request that is still up; null otherwise.
+        public var showing: String?
+        /// Whether the rotation also takes every image in the folder.
+        public var includeFolder: Bool
 
         public init(
             config: CycleConfig, status: CycleStatus, imageCount: Int?, holder: pid_t?,
@@ -276,6 +280,8 @@ extension Contract {
             selectionCount = selection.count
             selectionError = selection.error
             skipped = running ? (status.skipped ?? []) : []
+            showing = running ? status.showing : nil
+            includeFolder = selection.includeFolder
             // A held wallpaper has nothing coming, so a countdown would be a lie.
             let holding = running && (status.holding ?? false)
             // From whichever is later: the interval clock restarts without a new image.
@@ -309,6 +315,8 @@ extension Contract {
             try c.encode(selectionCount, forKey: .selectionCount)
             try c.encode(selectionError, forKey: .selectionError)
             try c.encode(skipped, forKey: .skipped)
+            try c.encode(showing, forKey: .showing)
+            try c.encode(includeFolder, forKey: .includeFolder)
         }
     }
 
@@ -341,21 +349,52 @@ extension Contract {
         public var active: Bool
         public var selectionPath: String
         public var entries: [Entry]
+        /// Whether the rotation also takes every image in the folder.
+        public var includeFolder: Bool
+        /// The configured folder, null when none is set.
+        public var folderPath: String?
+        /// What was last asked to be shown, shaped like an entry; null when unset.
+        public var showing: Entry?
+        /// ISO-8601 stamp of that request; null when unset.
+        public var showingSince: String?
 
-        public init(_ selection: Selection, resolver: SelectionResolver = SelectionResolver()) {
+        public init(
+            _ selection: Selection, resolver: SelectionResolver = SelectionResolver(),
+            config: CycleConfig = ConfigStore.load()
+        ) {
             active = selection.active
             selectionPath = SelectionStore.url.path
-            let resolved = resolver.resolveAll(selection.entries)
-            entries = zip(selection.entries, resolved).map { entry, r in
-                var out = Entry(
-                    resolvedPath: r.url?.path, wallpaperKind: r.kind, problem: r.problem?.rawValue)
-                switch entry {
-                case .system(let name): out.kind = "system"; out.name = name
-                case .file(let path): out.kind = "file"; out.path = path
-                case .unrecognised: out.wallpaperKind = nil
-                }
-                return out
+            includeFolder = selection.includeFolder
+            folderPath = config.playlistDirectory
+            showingSince = selection.showingSince
+            let all = selection.entries + (selection.showing.map { [$0] } ?? [])
+            let resolved = resolver.resolveAll(all)
+            let built = zip(all, resolved).map { entry, r in Self.entry(entry, r) }
+            entries = Array(built.prefix(selection.entries.count))
+            showing = selection.showing == nil ? nil : built.last
+        }
+
+        private static func entry(_ entry: SelectionEntry, _ r: SelectionResolver.Resolution) -> Entry {
+            var out = Entry(
+                resolvedPath: r.url?.path, wallpaperKind: r.kind, problem: r.problem?.rawValue)
+            switch entry {
+            case .system(let name): out.kind = "system"; out.name = name
+            case .file(let path): out.kind = "file"; out.path = path
+            case .unrecognised: out.wallpaperKind = nil
             }
+            return out
+        }
+
+        // Synthesized encoding drops nil values; the nullable fields are explicit nulls.
+        public func encode(to encoder: Encoder) throws {
+            var c = encoder.container(keyedBy: CodingKeys.self)
+            try c.encode(active, forKey: .active)
+            try c.encode(selectionPath, forKey: .selectionPath)
+            try c.encode(entries, forKey: .entries)
+            try c.encode(includeFolder, forKey: .includeFolder)
+            try c.encode(folderPath, forKey: .folderPath)
+            try c.encode(showing, forKey: .showing)
+            try c.encode(showingSince, forKey: .showingSince)
         }
     }
 

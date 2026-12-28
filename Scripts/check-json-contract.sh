@@ -121,11 +121,12 @@ expect_fields config "config show" playlistDirectory intervalSeconds shuffle rec
     imageCount configPath source selectionCount selectionError
 expect_fields status "status" running pid paused intervalSeconds playlistDirectory imageCount \
     currentImage currentEntry appliedAt nextAt position lastError deferredSince source selectionCount \
-    selectionError skipped
+    selectionError skipped showing includeFolder
 expect_fields agent "agent status" label plistPath plistExists loaded pid logPath program \
     programExists
 expect_envelope selection select show
-expect_fields selection "select show" active selectionPath entries
+expect_fields selection "select show" active selectionPath entries \
+    includeFolder folderPath showing showingSince
 expect_envelope arrange   layout arrange --dry-run
 expect_envelope applied   apply /nonexistent.jpg
 expect_envelope systemWallpapers system list
@@ -150,6 +151,9 @@ expect_envelope layout    layout nudge 0 --dx 20in
 echo "refused:"
 expect_refused cycle
 expect_refused select set
+# No folder is configured here, so including it has nothing to include.
+expect_refused select set --with-folder
+expect_refused show
 expect_refused selftest
 expect_refused preview
 expect_refused _render-dynamic
@@ -181,7 +185,12 @@ case "$reported" in
         touch "$SCRATCH/chosen.png"
         mkdir -p "$SCRATCH/folder"
         expect_envelope selection select set "$SCRATCH/chosen.png" "system:Sonoma"
+        # Show one wallpaper now, then drop the request; the list stays as it was.
+        expect_envelope selection show "$SCRATCH/chosen.png"
+        expect_envelope selection show --clear
         expect_envelope config    config set --dir "$SCRATCH/folder"
+        expect_envelope selection select set --with-folder
+        expect_envelope selection select set "$SCRATCH/chosen.png" --without-folder
         expect_envelope folder    folder list
         # One real PNG in the folder; `folder list` must return exactly it, as a still.
         printf '%s' 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==' \

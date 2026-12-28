@@ -23,6 +23,7 @@ struct Args {
     static let booleanFlags: Set<String> = [
         "dry-run", "sequential", "shuffle", "recursive", "no-recursive",
         "revert", "purge", "help", "h", "json", "verbose", "build-id",
+        "with-folder", "without-folder", "clear",
     ]
 
     init(_ argv: [String]) {
@@ -405,7 +406,7 @@ func cmdInfo() throws {
 let subcommands = [
     "info", "apply", "preview", "cycle", "verify-mapping", "selftest",
     "layout", "calibrate", "config", "agent", "restore", "status", "next",
-    "pause", "resume", "version", "help", "system", "select", "folder",
+    "pause", "resume", "version", "help", "system", "select", "folder", "show",
 ]
 
 func cmdVersion() {
@@ -506,15 +507,29 @@ func cmdFolder() throws {
 
 func printSelection(_ selection: Selection) {
     let report = Contract.SelectionReport(selection)
-    print(selection.isInUse
-          ? "chosen list: active, the cycler runs these \(report.entries.count) wallpaper(s)"
-          : "chosen list: off, the cycler runs the folder  (`wallspan select set` turns it on)")
-    for (i, e) in report.entries.enumerated() {
-        let what = e.kind.map { "\($0):\(e.name ?? e.path ?? "")" } ?? "unrecognised entry"
-        let detail = e.problem.map { "not usable: \($0)" }
-            ?? [e.wallpaperKind, e.resolvedPath.map { "-> \($0)" }].compactMap { $0 }.joined(separator: " ")
-        print("  \(i + 1). \(what)  \(detail)")
+    let count = report.entries.count
+    if selection.isInUse {
+        print(selection.includeFolder
+              ? "chosen list: active, the cycler runs these \(count) wallpaper(s) and the folder"
+              : "chosen list: active, the cycler runs these \(count) wallpaper(s)")
+    } else if selection.active, selection.includeFolder {
+        print("chosen list: active with only the folder, so the cycler runs the folder")
+    } else {
+        print("chosen list: off, the cycler runs the folder  (`wallspan select set` turns it on)")
     }
+    for (i, e) in report.entries.enumerated() {
+        print("  \(i + 1). \(describe(entry: e))")
+    }
+    if let showing = report.showing {
+        print("showing: \(describe(entry: showing))  (since \(report.showingSince ?? "?"))")
+    }
+}
+
+func describe(entry e: Contract.SelectionReport.Entry) -> String {
+    let what = e.kind.map { "\($0):\(e.name ?? e.path ?? "")" } ?? "unrecognised entry"
+    let detail = e.problem.map { "not usable: \($0)" }
+        ?? [e.wallpaperKind, e.resolvedPath.map { "-> \($0)" }].compactMap { $0 }.joined(separator: " ")
+    return "\(what)  \(detail)"
 }
 
 func cmdSelect() throws {
@@ -522,11 +537,22 @@ func cmdSelect() throws {
     func loaded() throws -> Selection { try SelectionStore.load().get() }
     switch sub {
     case "set":
-        let entries = try SelectionBuilder.entries(from: Array(args.positionals.dropFirst()))
+        if args.has("with-folder"), args.has("without-folder") {
+            fail("--with-folder and --without-folder cannot be used together")
+        }
+        let withFolder = args.has("with-folder")
+        if withFolder {
+            try Selection().requiringFolder(config: ConfigStore.load(), action: "to include")
+        }
+        let arguments = Array(args.positionals.dropFirst())
+        let entries = withFolder && arguments.isEmpty
+            ? [] : try SelectionBuilder.entries(from: arguments)
         // An unreadable file is replaced: `set` is the explicit recovery from one.
         var selection = (try? loaded()) ?? Selection()
         selection.entries = entries
         selection.active = true
+        if withFolder { selection.includeFolder = true }
+        if args.has("without-folder") { selection.includeFolder = false }
         try SelectionStore.save(selection)
         if jsonMode { emit(Contract.SelectionReport(selection), as: "selection") }
         printSelection(selection)
@@ -548,6 +574,29 @@ func cmdSelect() throws {
     default:
         fail("unknown: wallspan select \(sub)  (set | show | folder)")
     }
+}
+
+/// Puts one wallpaper up now without touching the rotation, paused or not.
+func cmdShow() throws {
+    let usage = "usage: wallspan show <entry>  |  wallspan show --clear  "
+        + "(an entry is system:<name> or a path to an image)"
+    // An unreadable file is reported, not replaced: only `select set` recovers from one.
+    let selection = try SelectionStore.load().get()
+    let updated: Selection
+    if args.has("clear") {
+        guard args.positionals.isEmpty else { fail(usage) }
+        updated = selection.clearingShow()
+    } else {
+        guard args.positionals.count == 1 else { fail(usage) }
+        guard let entry = try SelectionBuilder.entries(from: args.positionals).first else { fail(usage) }
+        updated = selection.showing(entry)
+    }
+    if updated != selection { try SelectionStore.save(updated) }
+    if jsonMode { emit(Contract.SelectionReport(updated), as: "selection") }
+    printSelection(updated)
+    print(InstanceLock.holder() != nil
+          ? "the running cycler picks this up within 5s"
+          : "nothing is cycling right now; `wallspan agent install` runs it in the background")
 }
 
 func cmdPreview() throws {
@@ -926,6 +975,9 @@ enum ApplyOrigin {
     case layout
     /// `current` had no render on disk for a Space that needs it.
     case space
+    /// A wallpaper shown on request (`stamp` set) or put back after a restart (nil). A pause
+    /// does not cancel it.
+    case show(key: String, stamp: ShowStamp?)
 
     var isAdvance: Bool {
         if case .advance = self { return true }
@@ -964,6 +1016,16 @@ final class Cycler {
     var selectionWalk: SelectionWalk?
     var selectionMTime: Date?
     var selectionError: String?
+    /// Why the folder part of a mixed rotation contributed nothing, as the last scan found.
+    var folderSkip: CycleStatus.Skipped?
+    /// The key of a wallpaper shown on request that is still on screen, in memory only.
+    var shownOverride: String?
+    /// The last show request started, so one render is not started twice for it.
+    var showStamp: ShowStamp?
+    /// A show that could not start yet: unusable, or a commit was running. Retried by the watch.
+    var pendingShow: (entry: SelectionEntry, stamp: ShowStamp)?
+    var showDeferred = false
+    var showUnusableGate = RepeatGate()
     var skipped: [CycleStatus.Skipped] = []
     /// Images refused as unsupported on the current layout, so they are skipped, not retried.
     var refused = RefusedImages()
@@ -1097,6 +1159,10 @@ final class Cycler {
             }
         }
         if fresh.shuffle != oldShuffle { selectionWalk = nil }
+        // The folder part of a rotation is scanned when the directory or recursion changes.
+        if source.isSelection, fresh.playlistDirectory != oldDir || fresh.recursive != oldRecursive {
+            retargetFolder()
+        }
         if source == .folder, fresh.playlistDirectory != oldDir || fresh.shuffle != oldShuffle
             || fresh.recursive != oldRecursive, pendingOrigin?.isAdvance == true {
             cancelRender("playlist changed")
@@ -1128,8 +1194,10 @@ final class Cycler {
     /// from the list on screen applies now instead of waiting out the interval.
     func reloadSelection(immediate: Bool) {
         let old = source
-        let (new, error) = CycleSource.choose(
-            SelectionStore.load(), forceFolder: overrides.playlistDirectory != nil, previous: old)
+        let loaded = SelectionStore.load()
+        let (new, error, folderProblem) = CycleSource.choose(
+            loaded, forceFolder: overrides.playlistDirectory != nil, previous: old, config: config)
+        if new != old || error == nil { folderSkip = folderProblem }
         let errorChanged = error != selectionError
         selectionError = error
         if let error, errorChanged {
@@ -1144,6 +1212,19 @@ final class Cycler {
                 StatusStore.save(status)
             }
         }
+        // Read on every call: a show leaves the rotation as it was, so the early return below
+        // would otherwise drop it.
+        var due: (entry: SelectionEntry, stamp: ShowStamp)?
+        if case .success(let selection) = loaded {
+            if let entry = selection.showing, let stamp = selection.showingStamp,
+               SelectionPlan.showAction(
+                showing: entry, since: selection.showingSince, applied: showStamp) == .apply {
+                due = (entry, stamp)
+            } else if selection.showing == nil || pendingShow?.stamp.key != selection.showingStamp?.key {
+                pendingShow = nil
+            }
+        }
+        defer { if let due { requestShow(due.entry, stamp: due.stamp) } }
         guard new != old else { publishSource(); return }
         source = new
         print("[\(timestamp())] selection changed: "
@@ -1167,9 +1248,12 @@ final class Cycler {
             awaitingUsable = false
         }
         publishSource()
-        switch SelectionPlan.changeAction(old: old, new: new, currentKey: currentKey) {
+        switch SelectionPlan.changeAction(
+            old: old, new: new, currentKey: currentKey, shown: shownOverride
+        ) {
         case .applyNow:
-            guard immediate else { return }
+            // A show that is due supersedes the change it came with.
+            guard immediate, due == nil else { return }
             print("[\(timestamp())] selection changed: applying now")
             retryWork?.cancel()
             retryWork = nil
@@ -1179,6 +1263,111 @@ final class Cycler {
             // Leaving a hold starts the interval clock, or `nextAt` would count from a stale apply.
             if old.holdsOne, !new.holdsOne { scheduleTimer() }
         }
+    }
+
+    /// Folds the folder's current images into a mixed rotation, and tells `status` whether it
+    /// now holds. Never applies anything: a shown wallpaper stays up.
+    func rescanMixed() {
+        guard case .mixed = source else { return }
+        retarget(includeFolder: true)
+    }
+
+    /// The configured folder or recursion changed. Touches only the folder part: a pending
+    /// edit of `selection.json` is left for its own reload, which can apply it now.
+    func retargetFolder() {
+        var includeFolder = false
+        if case .success(let selection) = SelectionStore.load() {
+            includeFolder = selection.includeFolder && selection.isInUse
+        }
+        retarget(includeFolder: includeFolder)
+    }
+
+    func retarget(includeFolder: Bool) {
+        let (new, problem) = source.retargeted(config: config, includeFolder: includeFolder)
+        folderSkip = problem
+        guard new != source else { return }
+        source = new
+        selectionWalk?.reconcile(keys: source.keys, currentKey: pendingKey ?? currentKey)
+        persistWalk()
+        publishSource()
+        print("[\(timestamp())] folder rescanned: \(new.entries.count) wallpapers in the rotation")
+    }
+
+    /// Why nothing from the folder joins a mixed rotation, plus entries that cannot be walked.
+    func standingSkips() -> [CycleStatus.Skipped] {
+        var list = source.chosen.filter { $0.key == nil }.map {
+            CycleStatus.Skipped(entry: $0.label, problem: SelectionProblem.unrecognised.rawValue)
+        }
+        if case .mixed = source, let problem = folderSkip { list.append(problem) }
+        return list
+    }
+
+    /// Chosen entries resolve in full; a folder image only has to exist.
+    func resolveEntry(_ entry: SelectionEntry) -> SelectionResolver.Resolution {
+        if case .mixed = source, case .file(let path) = entry, !source.chosen.contains(entry) {
+            return resolver.resolveFolderImage(path)
+        }
+        return resolver.resolve(entry)
+    }
+
+    // MARK: show now
+
+    /// Starts `entry` as the wallpaper on screen, whatever the rotation is doing.
+    func requestShow(_ entry: SelectionEntry, stamp: ShowStamp) {
+        pendingShow = (entry, stamp)
+        showStamp = stamp
+        attemptPendingShow()
+    }
+
+    func attemptPendingShow() {
+        guard let (entry, stamp) = pendingShow, let key = entry.key else { return }
+        guard !applying else { showDeferred = true; return }
+        showDeferred = false
+        let resolution = refused.filter(resolver.resolve(entry), layout: layout.fingerprint).resolution
+        guard let url = resolution.url else {
+            // The desktop stays as it is; the watch looks again while the show is pending.
+            let problem = (resolution.problem ?? .noSuchFile).rawValue
+            let message = "cannot show \(key): \(problem)"
+            if showUnusableGate.shouldPrint("\(key)\u{0}\(problem)") {
+                print("[\(timestamp())] \(message)")
+            }
+            recordSkipped(
+                skipped.filter { $0.entry != key } + [CycleStatus.Skipped(entry: key, problem: problem)],
+                error: message, alreadyLogged: [key])
+            return
+        }
+        pendingShow = nil
+        showUnusableGate.shouldPrint(nil)
+        if skipped.contains(where: { $0.entry == key }) {
+            clearSkipped(keeping: skipped.filter { $0.entry != key })
+        }
+        if StatusStore.load().lastError?.hasPrefix("cannot show") == true {
+            var status = StatusStore.load()
+            status.lastError = selectionError
+            StatusStore.save(status)
+        }
+        resumeTick?.cancel()
+        resumeTick = nil
+        coalescedTick = nil
+        cancelIdleWait()
+        pendingKey = nil
+        print("[\(timestamp())] showing \(key)")
+        startApply(image: url, layout: layout, origin: .show(key: key, stamp: stamp))
+    }
+
+    /// After a restart while paused: puts back what was on screen, or adopts it when it still is.
+    func restoreShown(key: String) {
+        guard let entry = SelectionEntry(key: key) else { return }
+        let resolution = refused.filter(resolveEntry(entry), layout: layout.fingerprint).resolution
+        guard let url = resolution.url else {
+            var status = StatusStore.load()
+            status.lastError = "cannot restore \(key): \((resolution.problem ?? .noSuchFile).rawValue)"
+            StatusStore.save(status)
+            return
+        }
+        if adoptShowing(url, key: key, position: nil) { return }
+        print("[\(timestamp())] restoring \(key)")
+        startApply(image: url, layout: layout, origin: .show(key: key, stamp: nil))
     }
 
     func persistWalk() {
@@ -1193,6 +1382,7 @@ final class Cycler {
         var status = StatusStore.load()
         status.source = source.isSelection ? "selection" : "folder"
         status.holding = source.holdsOne
+        status.showing = shownOverride
         status.intervalSeconds = interval
         StatusStore.save(status)
     }
@@ -1223,11 +1413,20 @@ final class Cycler {
     /// While nothing from the list is on screen, looks for an entry that has become usable —
     /// a built-in finishing its download — rather than waiting out the retry backoff.
     func pollForEntry() {
+        if let pending = pendingShow, SelectionPlan.shouldApplyForShow(
+            pending: true, busy: applying,
+            resolution: { refused.filter(resolver.resolve(pending.entry), layout: layout.fingerprint).resolution }
+        ) {
+            print("[\(timestamp())] the wallpaper to show is available now")
+            attemptPendingShow()
+            return
+        }
         guard SelectionPlan.shouldApplyForEntry(
-            awaiting: awaitingUsable, source: source, currentKey: currentKey, paused: config.paused,
+            awaiting: awaitingUsable, source: source, currentKey: currentKey, shown: shownOverride,
+            paused: config.paused,
             busy: applying || pendingImage != nil || renders.isRendering,
             resolutions: {
-                resolver.resolveAll(source.entries).map { refused.filter($0, layout: layout.fingerprint).resolution }
+                resolver.resolveAll(source.chosen).map { refused.filter($0, layout: layout.fingerprint).resolution }
             }
         ) else { return }
         print("[\(timestamp())] a chosen wallpaper is available now: applying")
@@ -1240,15 +1439,13 @@ final class Cycler {
     /// A list of one keeps its wallpaper up: nothing is rendered or set while it already is,
     /// and Spaces that lost it are reached through `spaceChanged`.
     func holdCheck(manual: Bool, fromTick: Bool) {
-        guard case .selection(let entries) = source, source.holdsOne,
-              let entry = entries.first(where: { $0.key != nil }) else { return }
+        guard source.isSelection, source.holdsOne,
+              let entry = source.entries.first(where: { $0.key != nil }) else { return }
         // Entries this build cannot walk are reported, never held.
-        let ignored = entries.filter { $0.key == nil }.map {
-            CycleStatus.Skipped(entry: $0.label, problem: SelectionProblem.unrecognised.rawValue)
-        }
+        let ignored = standingSkips()
         // Before the idle gate: a hold never waits for the user, and must not log a deferral.
         cancelIdleWait()
-        let held = refused.filter(resolver.resolve(entry), layout: layout.fingerprint)
+        let held = refused.filter(resolveEntry(entry), layout: layout.fingerprint)
         let decision = SelectionPlan.hold(
             key: entry.key, resolution: held.resolution, currentKey: currentKey, current: current,
             layoutDrawn: current != nil && !drawn.needsRepair(
@@ -1283,7 +1480,7 @@ final class Cycler {
 
     /// After a restart, a desktop already showing the render of the held entry is adopted
     /// rather than set again, which costs about 2.4s of CPU in WallpaperAgent.
-    func adoptShowing(_ url: URL, key: String?) -> Bool {
+    func adoptShowing(_ url: URL, key: String?, position: String? = "1/1") -> Bool {
         guard current == nil, let key else { return false }
         let all = Set(layout.entries.map(\.placement.uuid))
         let kind = OutputKind.of(url)
@@ -1294,10 +1491,15 @@ final class Cycler {
         shownPin = claim.pin
         current = url
         currentKey = key
+        // Adopted by a restart, a wallpaper outside the rotation is still a show.
+        shownOverride = position == nil && !source.keys.contains(key) ? key : nil
         drawn.drew(layout.fingerprint)
         print("[\(timestamp())] holding \(key): already on screen")
         var status = StatusStore.load()
-        status.recordApplied(image: url.path, entry: key, position: "1/1", at: status.appliedAt)
+        status.recordApplied(
+            image: url.path, entry: source.statusEntry(for: key), position: position ?? status.position,
+            at: status.appliedAt)
+        status.showing = shownOverride
         status.lastError = selectionError
         StatusStore.save(status)
         return true
@@ -1305,7 +1507,8 @@ final class Cycler {
 
     /// Takes the next usable chosen wallpaper, skipping and reporting the ones that are not.
     func advanceSelection(fromTick: Bool) {
-        guard case .selection(let entries) = source else { return }
+        guard source.isSelection else { return }
+        let entries = source.entries
         resumeTick?.cancel()
         resumeTick = nil
         coalescedTick = nil
@@ -1315,19 +1518,35 @@ final class Cycler {
                 keys: source.keys, shuffled: config.shuffle, resuming: StateStore.load())
         }
         let fingerprint = layout.fingerprint
-        let resolutions = resolver.resolveAll(entries)
-        refused.prune(keeping: Set(resolutions.compactMap { $0.url?.path }), layout: fingerprint)
+        // The chosen list is small and resolved whole; a folder's images only as they are met.
+        let chosen = source.chosen
+        let chosenResolved = resolver.resolveAll(chosen)
+        var folderPaths = Set<String>()
+        if case .mixed(_, let folder, _) = source {
+            folderPaths = Set(folder.compactMap { entry -> String? in
+                if case .file(let path) = entry { return path }
+                return nil
+            })
+        }
+        refused.prune(
+            keeping: Set(chosenResolved.compactMap { $0.url?.path }).union(folderPaths), layout: fingerprint)
         var table: [String: SelectionResolver.Resolution] = [:]
         var refusedKeys = Set<String>()
-        for (entry, resolution) in zip(entries, resolutions) {
+        for (entry, resolution) in zip(chosen, chosenResolved) {
             guard let key = entry.key else { continue }
             let filtered = refused.filter(resolution, layout: fingerprint)
             table[key] = filtered.resolution
             if filtered.refused { refusedKeys.insert(key) }
         }
-        let outcome = SelectionPlan.advance(walk: &selectionWalk!, entries: entries) {
-            $0.key.flatMap { table[$0] } ?? SelectionResolver.Resolution(problem: .unrecognised)
+        let outcome = SelectionPlan.advance(walk: &selectionWalk!, entries: entries) { entry in
+            guard let key = entry.key else { return SelectionResolver.Resolution(problem: .unrecognised) }
+            if let known = table[key] { return known }
+            let filtered = refused.filter(resolveEntry(entry), layout: fingerprint)
+            table[key] = filtered.resolution
+            if filtered.refused { refusedKeys.insert(key) }
+            return filtered.resolution
         }
+        let skippedNow = outcome.skipped + standingSkips().filter { $0.entry.hasPrefix("folder:") }
         guard let pick = outcome.pick else {
             // Nothing changes: the desktop keeps what it shows while the backoff retries.
             awaitingUsable = true
@@ -1335,7 +1554,7 @@ final class Cycler {
             if unavailableGate.shouldPrint(SelectionPlan.unavailableKey(outcome.skipped)) {
                 print("[\(timestamp())] \(message)")
             }
-            recordSkipped(outcome.skipped, error: message, alreadyLogged: refusedKeys)
+            recordSkipped(skippedNow, error: message, alreadyLogged: refusedKeys)
             persistWalk()
             scheduleRetry()
             return
@@ -1344,7 +1563,7 @@ final class Cycler {
         retryDelay = 15
         retryWork?.cancel()
         retryWork = nil
-        recordSkipped(outcome.skipped, alreadyLogged: refusedKeys)
+        recordSkipped(skippedNow, alreadyLogged: refusedKeys)
         let position = "\(selectionWalk!.index)/\(selectionWalk!.order.count)"
         print("[\(timestamp())] \(position)  \(pick.key)")
         pendingKey = pick.key
@@ -1478,6 +1697,7 @@ final class Cycler {
             coalescedTick = nil
             tick(scheduled: scheduled)
         }
+        if showDeferred, pendingShow != nil, !applying { attemptPendingShow() }
         if spaceRerun, !applying, !renders.isRendering {
             spaceRerun = false
             spaceChanged()
@@ -1609,6 +1829,7 @@ final class Cycler {
             if let rendered {
                 current = image
                 currentKey = key
+                shownOverride = nil
                 // A new image makes every Space stale, including the ones this is about to cover.
                 coverage.clear()
                 coverage.setTTL(interval: interval)
@@ -1636,12 +1857,15 @@ final class Cycler {
                 status.position = position
                 status.lastError = failure
             } else {
-                status.recordApplied(image: image.path, entry: key, position: position, at: Date())
+                status.recordApplied(
+                    image: image.path, entry: source.statusEntry(for: key), position: position, at: Date())
                 status.lastError = selectionError
+                status.showing = nil
             }
             StatusStore.save(status)
             // Reloaded: the run loop turned during the commit, so an earlier copy may be stale.
             var after = StateStore.load()
+            if rendered != nil, failure == nil { after.shownKey = key ?? "file:\(image.path)" }
             // Optional-chained: the playlist can be cleared mid-render, and persisting the old
             // position would write an index for a directory we have left.
             // By what was rendered, not `source`: the run loop turns during the commit.
@@ -1663,6 +1887,47 @@ final class Cycler {
         case .space:
             // The set is on disk now; the arrival is re-run against it.
             if rendered != nil { spaceRerun = true }
+        case .show(let showKey, let stamp):
+            if let rendered {
+                current = image
+                currentKey = showKey
+                // A restored wallpaper counts as a show only when the rotation does not hold it.
+                shownOverride = stamp != nil || !source.keys.contains(showKey) ? showKey : nil
+                coverage.clear()
+                coverage.setTTL(interval: interval)
+                var state = StateStore.load()
+                if state.captureOriginalIfNeeded(WallpaperApplier.currentWallpapers) {
+                    try? StateStore.save(state)
+                }
+                failure = commitRendered(rendered, layout: layout)
+                if failure == nil { drawn.drew(layout.fingerprint) } else { drawn.forget() }
+            } else if wasRefused {
+                print("[\(timestamp())] cannot show \(showKey): \(failure ?? "refused")")
+            }
+            var status = StatusStore.load()
+            if let failure {
+                status.lastError = failure
+            } else if rendered != nil {
+                status.recordApplied(
+                    image: image.path, entry: source.statusEntry(for: showKey), position: status.position,
+                    at: stamp != nil ? Date() : status.appliedAt)
+                status.lastError = selectionError
+                status.showing = shownOverride
+            }
+            StatusStore.save(status)
+            var after = StateStore.load()
+            if rendered != nil, failure == nil {
+                after.shownKey = showKey
+                if let stamp { after.showingApplied = stamp }
+                // Where the walk goes next, so the shown wallpaper is not repeated at once.
+                if stamp != nil {
+                    selectionWalk?.seek(to: showKey)
+                    selectionWalk?.persist(into: &after)
+                }
+            }
+            try? StateStore.save(after)
+            // The interval counts from the moment it went up.
+            if rendered != nil, failure == nil, stamp != nil, !config.paused { scheduleTimer() }
         }
     }
 
@@ -1687,7 +1952,11 @@ final class Cycler {
         reloadConfigIfChanged()
         // After the reload, so a resume written to the config takes effect on this tick
         // rather than the one after it.
-        if !config.paused { refreshSelectionIfModified() }
+        if !config.paused {
+            refreshSelectionIfModified()
+            // Holds included: images arriving in a held folder turn it into a rotation.
+            rescanMixed()
+        }
         switch SelectionPlan.tickAction(
             source: source, paused: config.paused, scheduled: scheduled, resumePending: resumeTick != nil
         ) {
@@ -1773,6 +2042,7 @@ final class Cycler {
         refused.endChain()
         reloadConfigIfChanged()
         refreshSelectionIfModified()
+        rescanMixed()
         if source.isSelection {
             if !config.paused { scheduleTimer() }
             if source.holdsOne {
@@ -2043,8 +2313,10 @@ func cmdCycle() throws {
     // `cycle <dir>` forces the folder for this run, as every flag outranks the files.
     let selectionMTime = (try? FileManager.default.attributesOfItem(
         atPath: SelectionStore.url.path)[.modificationDate]) as? Date
-    let (initialSource, selectionError) = CycleSource.choose(
-        SelectionStore.load(), forceFolder: overrides.playlistDirectory != nil, previous: .folder)
+    let loadedSelection = SelectionStore.load()
+    let (initialSource, selectionError, initialFolderProblem) = CycleSource.choose(
+        loadedSelection, forceFolder: overrides.playlistDirectory != nil, previous: .folder,
+        config: config)
     guard config.playlistDirectory != nil || initialSource.isSelection else {
         fail("""
         no playlist directory. Either pass one:
@@ -2069,6 +2341,7 @@ func cmdCycle() throws {
     c.coverage.setTTL(interval: c.interval)
     c.source = initialSource
     c.selectionError = selectionError
+    c.folderSkip = initialFolderProblem
     c.selectionMTime = selectionMTime
     cycler = c
 
@@ -2108,7 +2381,24 @@ func cmdCycle() throws {
         status.lastError = selectionError
         StatusStore.save(status)
     }
-    c.tick()
+    // Before the first tick: an unapplied show outranks the advance, and a paused restart puts
+    // back what was on screen instead of changing it.
+    let startState = StateStore.load()
+    c.showStamp = startState.showingApplied
+    let selection = try? loadedSelection.get()
+    switch SelectionPlan.startupAction(
+        paused: config.paused, showing: selection?.showingStamp, applied: startState.showingApplied,
+        shownKey: startState.shownKey
+    ) {
+    case .applyShow:
+        if let selection, let entry = selection.showing, let stamp = selection.showingStamp {
+            c.requestShow(entry, stamp: stamp)
+        }
+    case .restore(let key):
+        c.restoreShown(key: key)
+    case .tick:
+        c.tick()
+    }
     c.scheduleTimer()
     c.startConfigWatch()
     CGDisplayRegisterReconfigurationCallback(reconfigCallback, nil)
@@ -2414,7 +2704,7 @@ func usage() {
           switches that needed no work. --idle-defer holds a scheduled change until
           you stop typing; arriving at a Space and `next` never wait.
 
-      wallspan select set <entry>...
+      wallspan select set <entry>... [--with-folder|--without-folder]
       wallspan select show
       wallspan select folder
           Cycle a chosen list instead of the whole folder. An entry is
@@ -2425,6 +2715,16 @@ func usage() {
           wallpaper that is missing is skipped and reported, and stays in the
           list. `select folder` goes back to the folder, which keeps its
           settings; the list is kept for next time. Video wallpapers are refused.
+          --with-folder rotates every image in the folder too, including ones
+          added later; with no entries it is the whole folder. It needs a
+          folder (`config set --dir`).
+
+      wallspan show <entry>
+      wallspan show --clear
+          Put one wallpaper up now, within 5s, rotating or paused, without
+          changing the list or the pause. It follows you to every desktop. An
+          unusable one (missing, or a built-in not downloaded yet) leaves the
+          desktop alone and applies once it can. --clear drops the request.
 
       wallspan folder list
           The images in the configured folder that `cycle` would walk, and so the
@@ -2516,7 +2816,7 @@ func usage() {
 /// than emitting prose a caller cannot tell from a crash.
 let jsonCapable: Set<String> = [
     "info", "apply", "restore", "layout", "config", "agent",
-    "status", "next", "pause", "resume", "version", "calibrate", "system", "select", "folder",
+    "status", "next", "pause", "resume", "version", "calibrate", "system", "select", "folder", "show",
 ]
 
 if jsonMode, !jsonCapable.contains(args.subcommand) {
@@ -2559,6 +2859,7 @@ do {
     case "system":      try cmdSystem()
     case "select":      try cmdSelect()
     case "folder":      try cmdFolder()
+    case "show":        try cmdShow()
     case "config":      try cmdConfig()
     case "agent":       try cmdAgent()
     case "restore":     try cmdRestore()

@@ -48,6 +48,8 @@ public struct CycleStatus: Codable {
     public var source: String?
     /// True while the cycler holds a single chosen wallpaper, so no change is coming.
     public var holding: Bool?
+    /// The key of a wallpaper shown on request that is still up, nil once the rotation took over.
+    public var showing: String?
     public var updatedAt: Date
 
     public init(

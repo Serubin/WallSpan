@@ -19,6 +19,17 @@ public enum SelectionEntry: Equatable {
         }
     }
 
+    /// The entry a `key` names; nil for anything that is not `system:<name>` or `file:<path>`.
+    public init?(key: String) {
+        if key.hasPrefix("system:"), key.count > "system:".count {
+            self = .system(String(key.dropFirst("system:".count)))
+        } else if key.hasPrefix("file:"), key.count > "file:".count {
+            self = .file(String(key.dropFirst("file:".count)))
+        } else {
+            return nil
+        }
+    }
+
     /// Names the entry in logs and in `status.skipped`.
     public var label: String {
         if case .unrecognised(let raw) = self {
@@ -28,35 +39,84 @@ public enum SelectionEntry: Equatable {
     }
 }
 
+/// The last show a cycler applied: the entry's key and the request's stamp. A request is new
+/// when either differs, so two shows of one entry still count as two.
+public struct ShowStamp: Codable, Equatable {
+    public var key: String
+    public var since: String
+
+    public init(key: String, since: String) {
+        self.key = key
+        self.since = since
+    }
+}
+
 /// The chosen list. Its own file, not part of `config.json`: a wallspan that predates it
 /// re-encodes only the keys it knows on every config write, and would drop a new key.
 public struct Selection: Equatable {
     /// False means cycle the folder; the entries are kept so a front-end can show them again.
     public var active: Bool
     public var entries: [SelectionEntry]
+    /// True adds every image in the configured folder to the rotation, images added later too.
+    public var includeFolder: Bool
+    /// What a front-end asked to see now, apart from the rotation; nil when nothing was.
+    public var showing: SelectionEntry?
+    /// ISO-8601 with fractional seconds; stamps `showing`.
+    public var showingSince: String?
     /// Top-level keys this build does not know, as JSON fragments, written back unchanged.
     var extras: [String: Data]
 
     public init(active: Bool = false, entries: [SelectionEntry] = []) {
         self.active = active
         self.entries = entries
+        self.includeFolder = false
+        self.showing = nil
+        self.showingSince = nil
         self.extras = [:]
     }
 
-    /// True when the cycler runs the list rather than the folder.
+    /// True when the cycler runs the list rather than the folder. A list that is on but empty
+    /// is the folder, with or without `includeFolder`.
     public var isInUse: Bool { active && !entries.isEmpty }
+
+    /// The show request as the cycler compares it; nil when none is set or it cannot be walked.
+    public var showingStamp: ShowStamp? {
+        guard let key = showing?.key else { return nil }
+        return ShowStamp(key: key, since: showingSince ?? "")
+    }
+
+    /// Fails with `no_playlist_directory` when no folder is set. A running cycler would
+    /// otherwise retry against nothing with the desktop frozen.
+    public func requiringFolder(config: CycleConfig, action: String) throws {
+        guard config.playlistDirectory != nil else {
+            throw SelectionError(
+                .noPlaylistDirectory,
+                "no playlist directory is set, so there is no folder \(action). "
+                + "Set one with `wallspan config set --dir <path>`.")
+        }
+    }
 
     /// The list switched off, entries and unknown keys kept. Refused with no folder set,
     /// which would leave a running cycler retrying against nothing with the desktop frozen.
     public func returningToFolder(config: CycleConfig) throws -> Selection {
-        guard config.playlistDirectory != nil else {
-            throw SelectionError(
-                .noPlaylistDirectory,
-                "no playlist directory is set, so there is no folder to return to. "
-                + "Set one with `wallspan config set --dir <path>`.")
-        }
+        try requiringFolder(config: config, action: "to return to")
         var copy = self
         copy.active = false
+        return copy
+    }
+
+    /// A show request for `entry`, leaving the rotation alone.
+    public func showing(_ entry: SelectionEntry, now: Date = Date()) -> Selection {
+        var copy = self
+        copy.showing = entry
+        copy.showingSince = SelectionStore.stamp(now: now, after: showingSince)
+        return copy
+    }
+
+    public func clearingShow() -> Selection {
+        var copy = self
+        copy.showing = nil
+        copy.showingSince = nil
         return copy
     }
 }
@@ -99,7 +159,20 @@ public enum SelectionStore {
             }
             selection.entries = list.map(decodeEntry)
         }
-        for (key, value) in dict where key != "active" && key != "entries" {
+        if let raw = dict["includeFolder"] {
+            guard isBool(raw), let flag = raw as? Bool else {
+                return .failure(Unreadable(reason: "\"includeFolder\" is not true or false"))
+            }
+            selection.includeFolder = flag
+        }
+        if let raw = dict["showing"], !(raw is NSNull) { selection.showing = decodeEntry(raw) }
+        if let raw = dict["showingSince"], !(raw is NSNull) {
+            guard let text = raw as? String else {
+                return .failure(Unreadable(reason: "\"showingSince\" is not a string"))
+            }
+            selection.showingSince = text
+        }
+        for (key, value) in dict where !knownKeys.contains(key) {
             if let fragment = fragment(value) { selection.extras[key] = fragment }
         }
         return .success(selection)
@@ -113,16 +186,36 @@ public enum SelectionStore {
             }
         }
         dict["active"] = selection.active
-        dict["entries"] = try selection.entries.map { entry -> Any in
-            switch entry {
-            case .system(let name): return ["system": name]
-            case .file(let path): return ["file": path]
-            case .unrecognised(let raw):
-                return try JSONSerialization.jsonObject(with: raw, options: .fragmentsAllowed)
-            }
-        }
+        dict["entries"] = try selection.entries.map(encodeEntry)
+        // Written only when set, so a file from before them re-encodes byte for byte.
+        if selection.includeFolder { dict["includeFolder"] = true }
+        if let showing = selection.showing { dict["showing"] = try encodeEntry(showing) }
+        if let since = selection.showingSince { dict["showingSince"] = since }
         return try JSONSerialization.data(
             withJSONObject: dict, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
+    }
+
+    static func encodeEntry(_ entry: SelectionEntry) throws -> Any {
+        switch entry {
+        case .system(let name): return ["system": name]
+        case .file(let path): return ["file": path]
+        case .unrecognised(let raw):
+            return try JSONSerialization.jsonObject(with: raw, options: .fragmentsAllowed)
+        }
+    }
+
+    private static let knownKeys: Set<String> = [
+        "active", "entries", "includeFolder", "showing", "showingSince",
+    ]
+
+    /// A stamp for a show made at `now`. One millisecond past `previous` when they would be
+    /// equal, so two shows in the same instant are never merged into one.
+    public static func stamp(now: Date, after previous: String?) -> String {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let candidate = formatter.string(from: now)
+        guard candidate == previous, let was = formatter.date(from: candidate) else { return candidate }
+        return formatter.string(from: was.addingTimeInterval(0.001))
     }
 
     public static func save(_ selection: Selection, to url: URL = SelectionStore.url) throws {
@@ -211,6 +304,16 @@ public struct SelectionResolver {
             desktopPictures: desktopPictures, downloads: downloads) })
     }
 
+    /// A folder image, checked for existence only: no `detect` and no decode, so a rotation
+    /// over a large folder costs nothing for the images it does not pick.
+    public func resolveFolderImage(_ path: String) -> Resolution {
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: path, isDirectory: &isDir), !isDir.boolValue else {
+            return Resolution(problem: .noSuchFile, detail: "no such file: \(path)")
+        }
+        return Resolution(url: URL(fileURLWithPath: path))
+    }
+
     /// Resolves a whole list with one catalogue scan.
     public func resolveAll(_ entries: [SelectionEntry]) -> [Resolution] {
         var cached: [SystemWallpaper]?
@@ -282,7 +385,7 @@ public enum SelectionBuilder {
         from arguments: [String], resolver: SelectionResolver = SelectionResolver()
     ) throws -> [SelectionEntry] {
         guard !arguments.isEmpty else {
-            throw SelectionError(.badArgument, "usage: wallspan select set <entry>...  "
+            throw SelectionError(.badArgument, "usage: wallspan select set <entry>... [--with-folder|--without-folder]  "
                 + "(an entry is system:<name> or a path to an image)")
         }
         let catalogue = SystemWallpapers.catalogue(
@@ -340,28 +443,129 @@ public enum SelectionBuilder {
 public enum CycleSource: Equatable {
     case folder
     case selection([SelectionEntry])
+    /// The chosen entries together with the images of `directory`, as `.file` entries from
+    /// the last scan. The folder part is replaced by `rescanned(folder:)`.
+    case mixed(chosen: [SelectionEntry], folder: [SelectionEntry], directory: URL)
 
+    /// The chosen entries alone.
+    public var chosen: [SelectionEntry] {
+        switch self {
+        case .folder: return []
+        case .selection(let list): return list
+        case .mixed(let chosen, _, _): return chosen
+        }
+    }
+
+    /// Everything the rotation walks: the chosen entries, then folder images not already
+    /// chosen. A chosen file that is also in the folder is listed once, as chosen.
     public var entries: [SelectionEntry] {
-        if case .selection(let list) = self { return list }
-        return []
+        guard case .mixed(let chosen, let folder, _) = self else { return chosen }
+        var seen = Set(chosen.compactMap(\.key))
+        var merged = chosen
+        for entry in folder {
+            if let key = entry.key, seen.insert(key).inserted { merged.append(entry) }
+        }
+        return merged
     }
 
     public var keys: [String] { entries.compactMap(\.key) }
-    public var isSelection: Bool { if case .selection = self { return true } else { return false } }
+
+    /// What `status.currentEntry` records for the wallpaper `key`: nil for an image only the
+    /// folder supplies, the key itself for a chosen or shown one.
+    public func statusEntry(for key: String?) -> String? {
+        guard let key else { return nil }
+        return keys.contains(key) && !chosen.contains { $0.key == key } ? nil : key
+    }
+
+    public var isSelection: Bool {
+        if case .folder = self { return false }
+        return true
+    }
+
     /// One distinct entry to show means hold it, not rotate.
     public var holdsOne: Bool { isSelection && Set(keys).count == 1 }
 
+    /// The same source with the folder part replaced; any other source is returned as it was.
+    /// `directory` moves the folder when the configured one changed.
+    public func rescanned(folder: [SelectionEntry], directory: URL? = nil) -> CycleSource {
+        guard case .mixed(let chosen, _, let current) = self else { return self }
+        return .mixed(chosen: chosen, folder: folder, directory: directory ?? current)
+    }
+
+    /// The folder's images as entries, and why none were read when the folder cannot be.
+    public struct FolderScan: Equatable {
+        public var entries: [SelectionEntry]
+        public var problem: CycleStatus.Skipped?
+    }
+
+    /// The scan itself reports a failure, so a folder that exists but cannot be listed
+    /// (permission, a privacy prompt the agent cannot answer) is not mistaken for an empty one.
+    public static func scanFolder(
+        directory: URL, recursive: Bool,
+        scan: (URL, Bool) throws -> [URL] = { try Playlist.scan($0, recursive: $1) }
+    ) -> FolderScan {
+        let problem = CycleStatus.Skipped(
+            entry: "folder:\(directory.path)", problem: SelectionProblem.noSuchFile.rawValue)
+        guard let files = try? scan(directory, recursive) else {
+            return FolderScan(entries: [], problem: problem)
+        }
+        // A recursive walk of an unreadable folder yields nothing without throwing.
+        if files.isEmpty, (try? FileManager.default.contentsOfDirectory(atPath: directory.path)) == nil {
+            return FolderScan(entries: [], problem: problem)
+        }
+        return FolderScan(entries: files.map { .file($0.path) }, problem: nil)
+    }
+
+    /// The folder's images as entries; empty when the folder cannot be read.
+    public static func folderEntries(
+        directory: URL, recursive: Bool,
+        scan: (URL, Bool) throws -> [URL] = { try Playlist.scan($0, recursive: $1) }
+    ) -> [SelectionEntry] {
+        scanFolder(directory: directory, recursive: recursive, scan: scan).entries
+    }
+
+    /// This source after the configured folder or recursion changed, or the folder is listed
+    /// again. The chosen entries are kept as they are, so no read of `selection.json` is needed:
+    /// a pending edit of it is still seen by its own reload. `includeFolder` only matters for a
+    /// list that is not yet mixed. `problem` is why the folder contributed nothing, if so.
+    public func retargeted(
+        config: CycleConfig, includeFolder: Bool,
+        scan: (URL, Bool) throws -> [URL] = { try Playlist.scan($0, recursive: $1) }
+    ) -> (source: CycleSource, problem: CycleStatus.Skipped?) {
+        let wantsFolder: Bool
+        switch self {
+        case .folder: return (self, nil)
+        case .selection: wantsFolder = includeFolder
+        case .mixed: wantsFolder = true
+        }
+        guard wantsFolder, let directory = config.directoryURL else {
+            if case .mixed = self { return (.selection(chosen), nil) }
+            return (self, nil)
+        }
+        let scanned = CycleSource.scanFolder(directory: directory, recursive: config.recursive, scan: scan)
+        return (.mixed(chosen: chosen, folder: scanned.entries, directory: directory), scanned.problem)
+    }
+
     /// An unreadable file keeps `previous`, so a half-written edit cannot flip a running
     /// cycler to the folder; `forceFolder` is `cycle <dir>`, which outranks the files.
+    /// `scan` runs only for a list that includes the folder; `folderProblem` says why it
+    /// contributed nothing.
     public static func choose(
-        _ loaded: Result<Selection, SelectionStore.Unreadable>, forceFolder: Bool, previous: CycleSource
-    ) -> (source: CycleSource, error: String?) {
+        _ loaded: Result<Selection, SelectionStore.Unreadable>, forceFolder: Bool, previous: CycleSource,
+        config: CycleConfig = CycleConfig(),
+        scan: (URL, Bool) throws -> [URL] = { try Playlist.scan($0, recursive: $1) }
+    ) -> (source: CycleSource, error: String?, folderProblem: CycleStatus.Skipped?) {
         switch loaded {
         case .success(let selection):
-            if forceFolder || !selection.isInUse { return (.folder, nil) }
-            return (.selection(selection.entries), nil)
+            if forceFolder || !selection.isInUse { return (.folder, nil, nil) }
+            guard selection.includeFolder, let directory = config.directoryURL else {
+                return (.selection(selection.entries), nil, nil)
+            }
+            let scanned = scanFolder(directory: directory, recursive: config.recursive, scan: scan)
+            return (.mixed(chosen: selection.entries, folder: scanned.entries, directory: directory),
+                    nil, scanned.problem)
         case .failure(let unreadable):
-            return (forceFolder ? .folder : previous, "\(unreadable)")
+            return (forceFolder ? .folder : previous, "\(unreadable)", nil)
         }
     }
 }
@@ -403,6 +607,21 @@ public struct SelectionWalk: Equatable {
         for key in keys where !known.contains(key) {
             order.insert(key, at: Int.random(in: index...order.count))
         }
+    }
+
+    /// Marks `key` as the entry just shown, without a reconcile (which returns early when the
+    /// list is unchanged). Sequential continues after it; shuffled consumes it from the unplayed
+    /// part of the pass, and leaves a key already played where it is. A key not in the walk
+    /// changes nothing.
+    public mutating func seek(to key: String) {
+        guard let at = order.firstIndex(of: key) else { return }
+        if !shuffled {
+            index = at + 1
+            return
+        }
+        guard at >= index, index < order.count else { return }
+        order.swapAt(at, index)
+        index += 1
     }
 
     /// The next entry, reshuffling when the bag empties; nil only for an empty list.
@@ -534,12 +753,22 @@ public enum SelectionPlan {
     /// only while the last attempt found nothing, nothing from the list is up, and nothing
     /// is busy or paused; `resolutions` is only called once those hold.
     public static func shouldApplyForEntry(
-        awaiting: Bool, source: CycleSource, currentKey: String?, paused: Bool, busy: Bool,
-        resolutions: () -> [SelectionResolver.Resolution]
+        awaiting: Bool, source: CycleSource, currentKey: String?, shown: String? = nil, paused: Bool,
+        busy: Bool, resolutions: () -> [SelectionResolver.Resolution]
     ) -> Bool {
-        guard awaiting, !paused, !busy, awaitsEntry(source: source, currentKey: currentKey)
+        guard awaiting, !paused, !busy,
+              awaitsEntry(source: source, currentKey: currentKey, shown: shown)
         else { return false }
         return resolutions().contains { $0.url != nil }
+    }
+
+    /// Whether a show that could not be used yet can be now. Unlike the entry check this one
+    /// runs while paused too: a show is applied whatever the rotation is doing.
+    public static func shouldApplyForShow(
+        pending: Bool, busy: Bool, resolution: () -> SelectionResolver.Resolution
+    ) -> Bool {
+        guard pending, !busy else { return false }
+        return resolution().url != nil
     }
 
     public enum ChangeAction: Equatable {
@@ -549,19 +778,58 @@ public enum SelectionPlan {
     }
 
     /// What a changed choice does to a running cycler: apply now when the source changed or
-    /// what is on screen is not part of the list, otherwise wait for the interval.
-    public static func changeAction(old: CycleSource, new: CycleSource, currentKey: String?) -> ChangeAction {
+    /// what is on screen is not part of the list, otherwise wait for the interval. A shown
+    /// wallpaper outside the list stays up through edits, until an edit removes it from the list.
+    public static func changeAction(
+        old: CycleSource, new: CycleSource, currentKey: String?, shown: String? = nil
+    ) -> ChangeAction {
         guard old.isSelection == new.isSelection else { return .applyNow }
         guard new.isSelection else { return .reconcile }
         if let currentKey, new.keys.contains(currentKey) { return .reconcile }
+        if let shown, currentKey == shown {
+            return old.keys.contains(shown) && !new.keys.contains(shown) ? .applyNow : .reconcile
+        }
         return .applyNow
     }
 
     /// True while nothing from the list is on screen, so a waiting entry should be looked for.
-    public static func awaitsEntry(source: CycleSource, currentKey: String?) -> Bool {
+    /// A shown wallpaper counts as on screen: the rotation has nothing to take over from it.
+    public static func awaitsEntry(source: CycleSource, currentKey: String?, shown: String? = nil) -> Bool {
         guard source.isSelection, !source.entries.isEmpty else { return false }
         guard let currentKey else { return true }
+        if currentKey == shown { return false }
         return !source.keys.contains(currentKey)
+    }
+
+    public enum ShowAction: Equatable {
+        case apply
+        case none
+    }
+
+    /// Whether a show request is new. The pair (entry, stamp) decides, so showing the same
+    /// entry again counts, and so does another entry under the same stamp.
+    public static func showAction(
+        showing: SelectionEntry?, since: String?, applied: ShowStamp?
+    ) -> ShowAction {
+        guard let key = showing?.key else { return .none }
+        return ShowStamp(key: key, since: since ?? "") == applied ? .none : .apply
+    }
+
+    public enum StartupAction: Equatable {
+        /// Put the unapplied show up; the first tick's advance is skipped.
+        case applyShow
+        /// Paused: put back what was on screen.
+        case restore(key: String)
+        case tick
+    }
+
+    /// What the cycler does before its first tick.
+    public static func startupAction(
+        paused: Bool, showing: ShowStamp?, applied: ShowStamp?, shownKey: String?
+    ) -> StartupAction {
+        if let showing, showing != applied { return .applyShow }
+        if paused, let shownKey { return .restore(key: shownKey) }
+        return .tick
     }
 }
 
@@ -573,18 +841,24 @@ public struct SelectionSummary: Equatable {
     public var count: Int
     /// Why `selection.json` cannot be read, nil when it can.
     public var error: String?
+    /// Whether the rotation also takes every image in the folder.
+    public var includeFolder: Bool
 
-    public init(source: String = "folder", count: Int = 0, error: String? = nil) {
+    public init(
+        source: String = "folder", count: Int = 0, error: String? = nil, includeFolder: Bool = false
+    ) {
         self.source = source
         self.count = count
         self.error = error
+        self.includeFolder = includeFolder
     }
 
     public static func load(from url: URL = SelectionStore.url) -> SelectionSummary {
         switch SelectionStore.load(from: url) {
         case .success(let selection):
             return SelectionSummary(
-                source: selection.isInUse ? "selection" : "folder", count: selection.entries.count)
+                source: selection.isInUse ? "selection" : "folder", count: selection.entries.count,
+                includeFolder: selection.includeFolder)
         case .failure(let unreadable):
             return SelectionSummary(error: "\(unreadable)")
         }
