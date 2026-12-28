@@ -108,6 +108,8 @@ enum Contract {
         var playlistDirectory: String?
         var imageCount: Int?
         var currentImage: String?
+        /// `system:<name>` or `file:<path>`; absent from an older CLI, which means nil.
+        var currentEntry: String?
         var appliedAt: Date?
         var nextAt: Date?
         var position: String?
@@ -149,6 +151,7 @@ enum Contract {
             playlistDirectory = c.opt("playlistDirectory")
             imageCount = c.opt("imageCount")
             currentImage = c.opt("currentImage")
+            currentEntry = c.opt("currentEntry")
             appliedAt = c.opt("appliedAt")
             nextAt = c.opt("nextAt")
             position = c.opt("position")

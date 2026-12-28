@@ -37,13 +37,67 @@ final class ContractPayloadTests: XCTestCase {
         let p = try payload(report, key: "status")
         XCTAssertEqual(Set(p.keys), [
             "running", "pid", "paused", "intervalSeconds", "playlistDirectory", "imageCount",
-            "currentImage", "appliedAt", "nextAt", "position", "lastError", "deferredSince",
-            "source", "selectionCount", "selectionError", "skipped",
+            "currentImage", "currentEntry", "appliedAt", "nextAt", "position", "lastError",
+            "deferredSince", "source", "selectionCount", "selectionError", "skipped",
         ])
         assertNulls(p, [
-            "pid", "playlistDirectory", "imageCount", "currentImage", "appliedAt", "nextAt",
+            "pid", "playlistDirectory", "imageCount", "currentImage", "currentEntry", "appliedAt",
+            "nextAt",
             "position", "lastError", "deferredSince", "selectionError",
         ])
+    }
+
+    func testStatusEncodesTheCurrentEntryWhetherOrNotACyclerRuns() throws {
+        let status = CycleStatus(currentImage: "/d/a.heic", currentEntry: "system:Sonoma")
+        for holder: pid_t? in [nil, 42] {
+            let report = Contract.StatusReport(
+                config: CycleConfig(), status: status, imageCount: nil, holder: holder,
+                selection: selection)
+            XCTAssertEqual(try payload(report, key: "status")["currentEntry"] as? String, "system:Sonoma")
+        }
+    }
+
+    func testStatusWithoutTheKeyStillDecodes() throws {
+        let old = #"{"currentImage":"/d/a.heic","updatedAt":0}"#
+        let status = try JSONDecoder().decode(CycleStatus.self, from: Data(old.utf8))
+        XCTAssertEqual(status.currentImage, "/d/a.heic")
+        XCTAssertNil(status.currentEntry)
+    }
+
+    func testRecordAppliedWithNoEntryClearsAnEarlierBuiltIn() {
+        var status = CycleStatus(currentImage: "/d/a.heic", currentEntry: "system:Sonoma")
+        let at = Date(timeIntervalSince1970: 1_700_000_000)
+        status.recordApplied(image: "/p/b.png", entry: nil, position: "3/9", at: at)
+        XCTAssertEqual(status.currentImage, "/p/b.png")
+        XCTAssertNil(status.currentEntry)
+        XCTAssertEqual(status.position, "3/9")
+        XCTAssertEqual(status.appliedAt, at)
+    }
+
+    func testAfterApplyWritesNothingOnADryRunOrWhileACyclerRuns() {
+        let status = CycleStatus(currentImage: "/p/b.png")
+        XCTAssertNil(CycleStatus.afterApply(
+            status, image: "/d/a.heic", entry: "system:Sonoma", dryRun: true, cyclerRunning: false))
+        XCTAssertNil(CycleStatus.afterApply(
+            status, image: "/d/a.heic", entry: "system:Sonoma", dryRun: false, cyclerRunning: true))
+    }
+
+    func testAfterApplyDropsADeadCyclersProgressAndWarning() throws {
+        let status = CycleStatus(
+            currentImage: "/p/b.png", position: "12/40", lastError: "old warning")
+        let next = try XCTUnwrap(CycleStatus.afterApply(
+            status, image: "/d/a.heic", entry: "system:Sonoma", dryRun: false, cyclerRunning: false))
+        XCTAssertEqual(next.currentImage, "/d/a.heic")
+        XCTAssertEqual(next.currentEntry, "system:Sonoma")
+        XCTAssertNil(next.position)
+        XCTAssertNil(next.lastError)
+    }
+
+    func testDisplayNameUsesTheBuiltInNameElseTheBasename() {
+        XCTAssertEqual(CycleStatus.displayName(image: "/d/ID.heic", entry: "system:Sonoma"), "Sonoma")
+        XCTAssertEqual(CycleStatus.displayName(image: "/d/ID.heic", entry: "file:/d/ID.heic"), "ID.heic")
+        XCTAssertEqual(CycleStatus.displayName(image: "/d/ID.heic", entry: nil), "ID.heic")
+        XCTAssertEqual(CycleStatus.displayName(image: "/d/ID.heic", entry: "system:"), "ID.heic")
     }
 
     func testRunningStatusKeepsDatesAsISO8601Strings() throws {

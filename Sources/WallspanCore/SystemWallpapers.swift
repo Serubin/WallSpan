@@ -193,13 +193,20 @@ public enum SystemWallpapers {
     public static func file(
         for name: String, desktopPictures: URL = desktopPictures, downloads: [Download] = Download.defaults
     ) throws -> URL {
+        try wallpaperAndFile(for: name, desktopPictures: desktopPictures, downloads: downloads).file
+    }
+
+    /// `file(for:)` with the catalogue entry it resolved, whose `name` is the canonical one.
+    public static func wallpaperAndFile(
+        for name: String, desktopPictures: URL = desktopPictures, downloads: [Download] = Download.defaults
+    ) throws -> (wallpaper: SystemWallpaper, file: URL) {
         let wallpaper = try resolve(name, desktopPictures: desktopPictures, downloads: downloads)
         if wallpaper.kind == .video {
             throw WallpaperError.unsupported(
                 "\"\(wallpaper.name)\" is a video wallpaper; wallspan spans images, not video")
         }
         guard let path = wallpaper.path else { throw WallpaperError.notDownloaded(name: wallpaper.name) }
-        return path
+        return (wallpaper, path)
     }
 
     /// True for a `.madesktop` path, the descriptor macOS keeps next to each system wallpaper.
@@ -213,9 +220,17 @@ public enum SystemWallpapers {
         forDescriptor url: URL, desktopPictures: URL = desktopPictures,
         downloads: [Download] = Download.defaults
     ) throws -> URL {
+        try wallpaperAndFile(forDescriptor: url, desktopPictures: desktopPictures, downloads: downloads).file
+    }
+
+    /// `file(forDescriptor:)` with the catalogue entry it resolved.
+    public static func wallpaperAndFile(
+        forDescriptor url: URL, desktopPictures: URL = desktopPictures,
+        downloads: [Download] = Download.defaults
+    ) throws -> (wallpaper: SystemWallpaper, file: URL) {
         let name = url.deletingPathExtension().lastPathComponent
         do {
-            return try file(for: name, desktopPictures: desktopPictures, downloads: downloads)
+            return try wallpaperAndFile(for: name, desktopPictures: desktopPictures, downloads: downloads)
         } catch let error as WallpaperError {
             throw DescriptorError(file: url.lastPathComponent, name: name, underlying: error)
         }

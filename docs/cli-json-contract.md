@@ -143,6 +143,15 @@ countdown for a cycler that died an hour ago.
   render-memory or frame limit is reported as `unsupported_wallpaper` and skipped until its
   file or the display layout changes.
 
+- `currentEntry` — additive, `schema` stays 1. `system:<name>` or `file:<path>` (the form of
+  `skipped[].entry`) when a chosen wallpaper is on screen, else `null`: the folder supplied
+  it, nothing is applied, or the writer predates the key, so `null` means "unknown, use the
+  basename of `currentImage`". The cycler writes it with `currentImage`: a chosen-list pick
+  sets it and the next folder image clears it. `wallspan apply` writes it only when no
+  cycler runs, from the canonical built-in name (`apply --system sonoma` records
+  `system:Sonoma`; a plain path records `null`), and a dry run writes nothing. It survives an
+  app or agent restart, and is reported whether or not a cycler runs.
+
 ### The chosen list
 
 `wallspan select set` points the cycler at a list instead of the folder. An entry is

@@ -229,6 +229,9 @@ extension Contract {
         public var playlistDirectory: String?
         public var imageCount: Int?
         public var currentImage: String?
+        /// `system:<name>` or `file:<path>` when a chosen wallpaper is on screen, else null:
+        /// the folder supplied it, or the writer predates this key.
+        public var currentEntry: String?
         public var appliedAt: Date?
         /// When the next change is due. Computed here, not in the caller: the arithmetic is
         /// the CLI's business, and it is nil precisely when a countdown would be a lie —
@@ -265,6 +268,7 @@ extension Contract {
             playlistDirectory = config.playlistDirectory
             self.imageCount = imageCount
             currentImage = status.currentImage
+            currentEntry = status.currentEntry
             appliedAt = status.appliedAt
             // Only a cycler that knows the chosen list writes `source`; one without it is
             // cycling the folder whatever `selection.json` says.
@@ -295,6 +299,7 @@ extension Contract {
             try c.encode(playlistDirectory, forKey: .playlistDirectory)
             try c.encode(imageCount, forKey: .imageCount)
             try c.encode(currentImage, forKey: .currentImage)
+            try c.encode(currentEntry, forKey: .currentEntry)
             try c.encode(appliedAt, forKey: .appliedAt)
             try c.encode(nextAt, forKey: .nextAt)
             try c.encode(position, forKey: .position)
