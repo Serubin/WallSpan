@@ -143,6 +143,11 @@ countdown for a cycler that died an hour ago.
 - `selectionError` — `null`, or why `selection.json` cannot be read.
 - `showing` — `null`, or the key (`system:<name>` or `file:<path>`) of a wallpaper put up by
   `show` that is still on screen. The rotation taking over clears it. `null` while nothing runs.
+- `drawing` — `null`, or the key (`system:<name>` or `file:<path>`) of the render the cycler
+  is working on or will draw next, cleared when that render's result is recorded. A key that
+  differs from `showing` is normal: a rotation render may be ahead of a requested show. A
+  front-end that sees it set should wait rather than restart the agent. `null` while nothing
+  runs. Added without a schema change: `schema` stays 1, and a client reads a missing key as `null`.
 - `includeFolder` — whether the rotation also takes every image in the folder.
 - `skipped` — `[{entry, problem}]` the last advance or hold check could not use, empty when
   nothing was skipped. `entry` is `system:<name>` or `file:<path>`; `problem` is a `selection`

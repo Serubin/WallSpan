@@ -994,4 +994,66 @@ final class WallpaperChoiceTests: XCTestCase {
         let mine = shown.first { $0.name == "Mine" }!
         XCTAssertTrue(C.canRemove(mine, s))
     }
+
+    // MARK: - the poll after a click
+
+    private func pollStep(
+        up: Bool = false, pastDeadline: Bool = true, pastCap: Bool = false, running: Bool = true,
+        loaded: Bool = true, showing: String? = nil, drawing: String? = nil,
+        skipped: String? = nil, restarted: Bool = false, lastError: String? = nil
+    ) -> C.ShowPollStep {
+        C.showPollStep(
+            up: up, pastDeadline: pastDeadline, pastCap: pastCap, running: running,
+            agentLoaded: loaded, showing: showing, drawing: drawing, skippedProblem: skipped,
+            restarted: restarted, name: "Dunes", lastError: lastError)
+    }
+
+    func testSlowRenderIsNotRestarted() {
+        let key = "system:Dunes"
+        // Past the 7 s deadline, nothing shown before, the agent is mid-render of this key.
+        XCTAssertEqual(pollStep(drawing: key), .keepPollingDrawing)
+        // Mid-render of another key (a rotation render ahead of the show) counts as healthy.
+        XCTAssertEqual(pollStep(drawing: "file:/pics/a.png"), .keepPollingDrawing)
+        // A slow render after the restart is not restarted a second time either.
+        XCTAssertEqual(pollStep(drawing: key, restarted: true), .keepPollingDrawing)
+        // The restart-once path must not be reachable while drawing.
+        XCTAssertNotEqual(pollStep(drawing: key), .restart)
+        // Once it is up, the poll is done.
+        XCTAssertEqual(pollStep(up: true, showing: key, drawing: nil), .done)
+    }
+
+    func testStaleAgentIsRestartedOnce() {
+        // No `drawing` key and nothing shown: an agent that predates `show`.
+        XCTAssertEqual(pollStep(), .restart)
+        // Before the deadline it just keeps polling.
+        XCTAssertEqual(pollStep(pastDeadline: false), .keepPolling)
+        // After the restart it reports and does not restart again.
+        guard case .report(let text) = pollStep(restarted: true) else {
+            return XCTFail("expected a report after the restart")
+        }
+        XCTAssertTrue(text.contains("wallspan agent install"))
+    }
+
+    func testDrawingCapStopsWithInfoNotRestart() {
+        XCTAssertEqual(pollStep(pastCap: true, drawing: "system:Dunes"), .stillDrawing)
+        XCTAssertEqual(pollStep(pastCap: true, drawing: "system:Dunes", restarted: true), .stillDrawing)
+        // The cap changes nothing when nothing is drawing.
+        XCTAssertEqual(pollStep(pastCap: true), .restart)
+    }
+
+    func testSkippedShowReportsBeforeDrawing() {
+        // A refused show reports at the deadline even while a rotation render draws another key.
+        XCTAssertEqual(
+            pollStep(drawing: "file:/pics/a.png", skipped: "no_such_file", lastError: "Because."),
+            .report("Wallspan couldn't put Dunes up: no_such_file. Because."))
+        XCTAssertEqual(
+            pollStep(skipped: "no_such_file"),
+            .report("Wallspan couldn't put Dunes up: no_such_file."))
+    }
+
+    func testAMissingAgentIsReportedNotRestartedByThePoll() {
+        // Not loaded: `cyclingSteps` installs it before `show`; the poll only reports.
+        XCTAssertEqual(pollStep(loaded: false), .report("Wallspan hasn't put Dunes up yet."))
+        XCTAssertEqual(pollStep(running: false), .report("Wallspan hasn't put Dunes up yet."))
+    }
 }

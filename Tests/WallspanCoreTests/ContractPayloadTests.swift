@@ -39,12 +39,13 @@ final class ContractPayloadTests: XCTestCase {
             "running", "pid", "paused", "intervalSeconds", "playlistDirectory", "imageCount",
             "currentImage", "currentEntry", "appliedAt", "nextAt", "position", "lastError",
             "deferredSince", "source", "selectionCount", "selectionError", "skipped",
-            "showing", "includeFolder",
+            "showing", "drawing", "includeFolder",
         ])
         assertNulls(p, [
             "pid", "playlistDirectory", "imageCount", "currentImage", "currentEntry", "appliedAt",
             "nextAt",
             "position", "lastError", "deferredSince", "selectionError", "showing",
+            "drawing",
         ])
     }
 

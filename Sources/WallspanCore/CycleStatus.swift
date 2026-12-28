@@ -50,6 +50,9 @@ public struct CycleStatus: Codable {
     public var holding: Bool?
     /// The key of a wallpaper shown on request that is still up, nil once the rotation took over.
     public var showing: String?
+    /// The key of the render the cycler is working on or will draw next, nil when none is in
+    /// flight. A front-end uses it to tell a healthy agent mid-render from one that predates `show`.
+    public var drawing: String?
     /// The pid of a cycler that takes the cache lock, written at startup. `storage clear-cache`
     /// refuses while the running cycler is not this one, since it would never see the lock.
     public var cacheLockPid: Int?
@@ -121,6 +124,66 @@ extension CycleStatus {
             next.appliedAt = nil
         }
         return next
+    }
+
+    /// Marks `key` as the render in flight.
+    public static func startedDrawing(_ status: CycleStatus, key: String) -> CycleStatus {
+        var out = status
+        out.drawing = key
+        return out
+    }
+
+    /// For the renders that record no result (`.layout`, `.space`, a cancel, a show that could
+    /// not be resolved): nothing is in flight now, except a deferred show's key as `next`.
+    public static func afterDrawingEnded(_ status: CycleStatus, next: String?) -> CycleStatus {
+        var out = status
+        out.drawing = next
+        return out
+    }
+
+    /// A cycler that just started has no render in flight, whatever a dead one left behind.
+    public static func atStartup(_ status: CycleStatus) -> CycleStatus {
+        afterDrawingEnded(status, next: nil)
+    }
+
+    /// What an advance render's result writes: the new wallpaper on success, the error on
+    /// failure, and `drawing` set to `next` in the same value.
+    public static func afterAdvanceResult(
+        _ status: CycleStatus, image: String, entry: String?, position: String, failure: String?,
+        selectionError: String?, intervalSeconds: Double, at: Date, next: String?
+    ) -> CycleStatus {
+        var out = status
+        out.drawing = next
+        out.intervalSeconds = intervalSeconds
+        if let failure {
+            out.position = position
+            out.lastError = failure
+        } else {
+            out.recordApplied(image: image, entry: entry, position: position, at: at)
+            out.lastError = selectionError
+            out.showing = nil
+        }
+        return out
+    }
+
+    /// What a show render's result writes. `rendered` is false when the render never produced
+    /// a set (refused or failed to render), which leaves the screen fields alone.
+    public static func afterShowResult(
+        _ status: CycleStatus, image: String, entry: String?, rendered: Bool, failure: String?,
+        selectionError: String?, shownOverride: String?, stamped: Bool, at: Date, next: String?
+    ) -> CycleStatus {
+        var out = status
+        out.drawing = next
+        if let failure {
+            out.lastError = failure
+        } else if rendered {
+            out.recordApplied(
+                image: image, entry: entry, position: status.position,
+                at: stamped ? at : status.appliedAt)
+            out.lastError = selectionError
+            out.showing = shownOverride
+        }
+        return out
     }
 
     /// The name a front-end shows for what is on screen: the built-in's name from a
