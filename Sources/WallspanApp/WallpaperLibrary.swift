@@ -578,7 +578,8 @@ final class WallpaperLibrary: ObservableObject {
         if let key = change.shows {
             let name = tiles.first { $0.id == key }?.name ?? key
             poll(key: key, name: name, generation: generation, runner: runner,
-                 deadline: Date().addingTimeInterval(Self.pollSeconds), restarted: false)
+                 deadline: Date().addingTimeInterval(Self.pollSeconds),
+                 cap: Date().addingTimeInterval(Self.drawingCapSeconds), restarted: false)
         } else if let id = leaving {
             pollLeaving(id: id, generation: generation, runner: runner,
                         deadline: Date().addingTimeInterval(Self.pollSeconds))
@@ -588,6 +589,9 @@ final class WallpaperLibrary: ObservableObject {
     // MARK: - waiting for the cycler
 
     private static let pollSeconds: TimeInterval = 7
+    /// How long after a click the window keeps polling for a wallpaper that is still drawing.
+    /// It bounds the polling, not the render, which a multi-display dynamic one can outlast.
+    private static let drawingCapSeconds: TimeInterval = 300
 
     /// Blocks the CLI queue, which the action holds anyway, until `status` no longer has `id`
     /// up, or the poll window ends.
@@ -604,11 +608,12 @@ final class WallpaperLibrary: ObservableObject {
         return false
     }
 
-    /// Polls `status` for up to 7 s until the cycler reports what was shown. It holds nothing,
-    /// so the user can click again at once; a newer action makes this one report nothing.
+    /// Polls `status` until the cycler reports what was shown, deciding at each step through
+    /// `WallpaperChoice.showPollStep`. It holds nothing, so the user can click again at once; a
+    /// newer action makes this one report nothing.
     private func poll(
         key: String, name: String, generation: Int, runner: CLIRunner, deadline: Date,
-        restarted: Bool
+        cap: Date, restarted: Bool
     ) {
         queue.asyncAfter(deadline: .now() + 0.5) { [weak self] in
             let status = try? runner.status()
@@ -624,19 +629,51 @@ final class WallpaperLibrary: ObservableObject {
                         showing: $0.showing, currentImage: $0.currentImage,
                         currentEntry: $0.currentEntry, tiles: self.tiles) == key
                 } ?? false
-                if up {
+                let now = Date()
+                let step = WallpaperChoice.showPollStep(
+                    up: up, pastDeadline: now >= deadline, pastCap: now >= cap,
+                    running: status?.running == true, agentLoaded: self.agent?.loaded == true,
+                    showing: status?.showing, drawing: status?.drawing,
+                    skippedProblem: self.skipped[key], restarted: restarted, name: name,
+                    lastError: status?.lastError)
+                let again = {
+                    self.poll(key: key, name: name, generation: generation, runner: runner,
+                              deadline: deadline, cap: cap, restarted: restarted)
+                }
+                switch step {
+                case .done:
                     self.shownID = nil
+                    self.clearDrawingNotice(name)
                     self.onRefresh?()
                     self.reload()
-                } else if Date() < deadline {
-                    self.poll(key: key, name: name, generation: generation, runner: runner,
-                              deadline: deadline, restarted: restarted)
-                } else {
-                    self.pollEnded(key: key, name: name, generation: generation, runner: runner,
-                                   status: status, restarted: restarted)
+                case .keepPolling:
+                    again()
+                case .keepPollingDrawing:
+                    self.notice = .info(Self.drawingNotice(name))
+                    again()
+                case .restart:
+                    self.restartAgent(key: key, name: name, generation: generation,
+                                      runner: runner, cap: cap)
+                case .stillDrawing:
+                    self.shownID = nil
+                    self.notice = .info(
+                        "Wallspan is still drawing \(name); it goes up when it's done.")
+                    self.onRefresh?()
+                    self.reload()
+                case .report(let text):
+                    self.shownID = nil
+                    self.notice = .failure(text)
+                    self.onRefresh?()
+                    self.reload()
                 }
             }
         }
+    }
+
+    private static func drawingNotice(_ name: String) -> String { "Still drawing \(name)…" }
+
+    private func clearDrawingNotice(_ name: String) {
+        if notice == .info(Self.drawingNotice(name)) { notice = nil }
     }
 
     /// Polls `status` for up to 7 s until the cycler has put something other than `id` up.
@@ -672,49 +709,30 @@ final class WallpaperLibrary: ObservableObject {
 
     /// An agent that predates `show` never sets `showing`; it is restarted once, then the
     /// message names what to do.
-    private func pollEnded(
-        key: String, name: String, generation: Int, runner: CLIRunner,
-        status: Contract.Status?, restarted: Bool
+    private func restartAgent(
+        key: String, name: String, generation: Int, runner: CLIRunner, cap: Date
     ) {
-        let agentRunning = status?.running == true && agent?.loaded == true
-        if !restarted, agentRunning, status?.showing == nil, skipped[key] == nil {
-            let own = cycling.agentOnNewerBinary && cycling.agentProgramExists
-                ? cycling.agentProgram : nil
-            let binary = own ?? cycling.resolvedBinary
-            notice = .info("Restarting Wallspan…")
-            queue.async { [weak self] in
-                var failure: String?
-                do { try runner.run(["agent", "install", "--binary", binary], timeout: 60) } catch {
-                    failure = error.localizedDescription
-                }
-                DispatchQueue.main.async {
-                    guard let self, generation == self.actionGeneration else { return }
-                    if let failure {
-                        self.shownID = nil
-                        self.notice = .failure("Couldn't restart Wallspan: \(failure)")
-                    } else {
-                        self.poll(key: key, name: name, generation: generation, runner: runner,
-                                  deadline: Date().addingTimeInterval(Self.pollSeconds),
-                                  restarted: true)
-                    }
+        let own = cycling.agentOnNewerBinary && cycling.agentProgramExists
+            ? cycling.agentProgram : nil
+        let binary = own ?? cycling.resolvedBinary
+        notice = .info("Restarting Wallspan…")
+        queue.async { [weak self] in
+            var failure: String?
+            do { try runner.run(["agent", "install", "--binary", binary], timeout: 60) } catch {
+                failure = error.localizedDescription
+            }
+            DispatchQueue.main.async {
+                guard let self, generation == self.actionGeneration else { return }
+                if let failure {
+                    self.shownID = nil
+                    self.notice = .failure("Couldn't restart Wallspan: \(failure)")
+                } else {
+                    self.poll(key: key, name: name, generation: generation, runner: runner,
+                              deadline: Date().addingTimeInterval(Self.pollSeconds), cap: cap,
+                              restarted: true)
                 }
             }
-            return
         }
-        shownID = nil
-        var text: String
-        if skipped[key] == nil, restarted || (agentRunning && status?.showing == nil) {
-            text = "Wallspan didn't put this up. Turn Wallspan off and on again, or run "
-                + "`wallspan agent install`."
-        } else if let problem = skipped[key] {
-            text = "Wallspan couldn't put \(name) up: \(problem)."
-        } else {
-            text = "Wallspan hasn't put \(name) up yet."
-        }
-        if let error = status?.lastError { text += " \(error)" }
-        notice = .failure(text)
-        onRefresh?()
-        reload()
     }
 
     // MARK: - cache storage

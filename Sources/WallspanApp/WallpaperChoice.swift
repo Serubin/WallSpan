@@ -855,6 +855,48 @@ enum WallpaperChoice {
         currentID(showing: showing, currentImage: currentImage, currentEntry: currentEntry, tiles: tiles) != id
     }
 
+    // MARK: - waiting for a shown wallpaper
+
+    /// What the poll after a click does next.
+    enum ShowPollStep: Equatable {
+        case done
+        case keepPolling
+        /// Past the 7 s deadline, with the agent still drawing: keep going, and say so.
+        case keepPollingDrawing
+        case restart
+        /// The cap passed with the agent still drawing: stop polling, without a failure.
+        case stillDrawing
+        case report(String)
+    }
+
+    /// Decides the poll's next move. `skippedProblem` is the cycler's reason for refusing the
+    /// key; `restarted` is true on the follow-up poll after the one restart.
+    static func showPollStep(
+        up: Bool, pastDeadline: Bool, pastCap: Bool, running: Bool, agentLoaded: Bool,
+        showing: String?, drawing: String?, skippedProblem: String?, restarted: Bool,
+        name: String, lastError: String?
+    ) -> ShowPollStep {
+        if up { return .done }
+        guard pastDeadline else { return .keepPolling }
+        // A refused show is reported even while a rotation render is drawing another key.
+        if skippedProblem == nil, running, drawing != nil {
+            return pastCap ? .stillDrawing : .keepPollingDrawing
+        }
+        let agentRunning = running && agentLoaded
+        if skippedProblem == nil, !restarted, agentRunning, showing == nil { return .restart }
+        var text: String
+        if skippedProblem == nil, restarted || (agentRunning && showing == nil) {
+            text = "Wallspan didn't put this up. Turn Wallspan off and on again, or run "
+                + "`wallspan agent install`."
+        } else if let problem = skippedProblem {
+            text = "Wallspan couldn't put \(name) up: \(problem)."
+        } else {
+            text = "Wallspan hasn't put \(name) up yet."
+        }
+        if let lastError { text += " \(lastError)" }
+        return .report(text)
+    }
+
     // MARK: - the stage
 
     struct Stage: Equatable {

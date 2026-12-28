@@ -124,6 +124,9 @@ enum Contract {
         /// The key of a wallpaper put up by `show` that is still on screen; nil from an older
         /// CLI, and while nothing runs.
         var showing: String?
+        /// The key of the render the cycler is working on or will draw next; nil when none is in
+        /// flight, from an older CLI, and while nothing runs.
+        var drawing: String?
         /// Whether the rotation also takes every image in the folder.
         var includeFolder: Bool
 
@@ -150,6 +153,7 @@ enum Contract {
             selectionError = c.opt("selectionError")
             skipped = c.or("skipped", [])
             showing = c.opt("showing")
+            drawing = c.opt("drawing")
             includeFolder = c.or("includeFolder", false)
             running = c.or("running", false)
             pid = c.opt("pid")

@@ -123,7 +123,7 @@ expect_fields config "config show" playlistDirectory intervalSeconds shuffle rec
     imageCount configPath source selectionCount selectionError
 expect_fields status "status" running pid paused intervalSeconds playlistDirectory imageCount \
     currentImage currentEntry appliedAt nextAt position lastError deferredSince source selectionCount \
-    selectionError skipped showing includeFolder
+    selectionError skipped showing drawing includeFolder
 expect_fields agent "agent status" label plistPath plistExists loaded pid logPath program \
     programExists
 expect_envelope selection select show

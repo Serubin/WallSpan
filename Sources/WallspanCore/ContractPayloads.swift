@@ -254,6 +254,9 @@ extension Contract {
         public var skipped: [CycleStatus.Skipped]
         /// The key of a wallpaper shown on request that is still up; null otherwise.
         public var showing: String?
+        /// The key of the render the cycler is working on or will draw next; null when none is
+        /// in flight, and while nothing runs.
+        public var drawing: String?
         /// Whether the rotation also takes every image in the folder.
         public var includeFolder: Bool
 
@@ -281,6 +284,7 @@ extension Contract {
             selectionError = selection.error
             skipped = running ? (status.skipped ?? []) : []
             showing = running ? status.showing : nil
+            drawing = running ? status.drawing : nil
             includeFolder = selection.includeFolder
             // A held wallpaper has nothing coming, so a countdown would be a lie.
             let holding = running && (status.holding ?? false)
@@ -316,6 +320,7 @@ extension Contract {
             try c.encode(selectionError, forKey: .selectionError)
             try c.encode(skipped, forKey: .skipped)
             try c.encode(showing, forKey: .showing)
+            try c.encode(drawing, forKey: .drawing)
             try c.encode(includeFolder, forKey: .includeFolder)
         }
     }

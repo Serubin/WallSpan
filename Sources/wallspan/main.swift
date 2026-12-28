@@ -1477,7 +1477,7 @@ final class Cycler {
             }
             recordSkipped(
                 skipped.filter { $0.entry != key } + [CycleStatus.Skipped(entry: key, problem: problem)],
-                error: message, alreadyLogged: [key])
+                error: message, alreadyLogged: [key], endsDrawing: pendingImage == nil)
             return
         }
         pendingShow = nil
@@ -1533,7 +1533,8 @@ final class Cycler {
 
     /// Records what an advance or hold check skipped; `error` replaces `lastError` when given.
     func recordSkipped(
-        _ list: [CycleStatus.Skipped], error: String? = nil, alreadyLogged: Set<String> = []
+        _ list: [CycleStatus.Skipped], error: String? = nil, alreadyLogged: Set<String> = [],
+        endsDrawing: Bool = false
     ) {
         skipped = list
         for item in SelectionPlan.skipsToLog(list, alreadyLogged: alreadyLogged) {
@@ -1542,6 +1543,7 @@ final class Cycler {
         var status = StatusStore.load()
         status.skipped = list
         if let error { status.lastError = error }
+        if endsDrawing { status = CycleStatus.afterDrawingEnded(status, next: nil) }
         StatusStore.save(status)
     }
 
@@ -1794,6 +1796,17 @@ final class Cycler {
         return true
     }
 
+    /// The key of a show waiting on the commit in progress; it takes the cycler next, so
+    /// `drawing` carries over to it rather than going nil in between.
+    var deferredShowKey: String? {
+        showDeferred ? pendingShow?.entry.key : nil
+    }
+
+    /// Records that no render is in flight, for the paths that save no result.
+    func endDrawing() {
+        StatusStore.save(CycleStatus.afterDrawingEnded(StatusStore.load(), next: deferredShowKey))
+    }
+
     /// Drops the render in flight without starting another.
     func cancelRender(_ reason: String) {
         guard pendingImage != nil else { return }
@@ -1801,6 +1814,7 @@ final class Cycler {
         pendingImage = nil
         pendingOrigin = nil
         pendingKey = nil
+        endDrawing()
         print("[\(timestamp())] \(reason): render cancelled")
         repairLayout()
         DispatchQueue.main.async { [weak self] in self?.flushDeferred() }
@@ -1884,6 +1898,9 @@ final class Cycler {
     ) {
         pendingImage = image
         pendingOrigin = origin
+        let drawingKey: String
+        if case .show(let showKey, _) = origin { drawingKey = showKey } else { drawingKey = "file:\(image.path)" }
+        StatusStore.save(CycleStatus.startedDrawing(StatusStore.load(), key: drawingKey))
         renders.request(
             work: { cancel in
                 // Before the render reads the file, so a swap mid-render reads as a change.
@@ -1998,20 +2015,12 @@ final class Cycler {
                     drawn.forget()
                 }
             }
-            var status = StatusStore.load()
-            status.intervalSeconds = interval
-            if let failure {
-                // The desktop still shows whatever last succeeded, so currentImage and
-                // appliedAt keep pointing at that rather than at the image that failed.
-                status.position = position
-                status.lastError = failure
-            } else {
-                status.recordApplied(
-                    image: image.path, entry: source.statusEntry(for: key), position: position, at: Date())
-                status.lastError = selectionError
-                status.showing = nil
-            }
-            StatusStore.save(status)
+            // On failure the desktop still shows whatever last succeeded, so currentImage and
+            // appliedAt keep pointing at that rather than at the image that failed.
+            StatusStore.save(CycleStatus.afterAdvanceResult(
+                StatusStore.load(), image: image.path, entry: source.statusEntry(for: key),
+                position: position, failure: failure, selectionError: selectionError,
+                intervalSeconds: interval, at: Date(), next: deferredShowKey))
             // Reloaded: the run loop turned during the commit, so an earlier copy may be stale.
             var after = StateStore.load()
             if rendered != nil, failure == nil { after.shownKey = key ?? "file:\(image.path)" }
@@ -2033,9 +2042,11 @@ final class Cycler {
                displays == nil {
                 drawn.drew(layout.fingerprint)
             }
+            endDrawing()
         case .space:
             // The set is on disk now; the arrival is re-run against it.
             if rendered != nil { spaceRerun = true }
+            endDrawing()
         case .show(let showKey, let stamp):
             if let rendered {
                 current = image
@@ -2053,17 +2064,11 @@ final class Cycler {
             } else if wasRefused {
                 print("[\(timestamp())] cannot show \(showKey): \(failure ?? "refused")")
             }
-            var status = StatusStore.load()
-            if let failure {
-                status.lastError = failure
-            } else if rendered != nil {
-                status.recordApplied(
-                    image: image.path, entry: source.statusEntry(for: showKey), position: status.position,
-                    at: stamp != nil ? Date() : status.appliedAt)
-                status.lastError = selectionError
-                status.showing = shownOverride
-            }
-            StatusStore.save(status)
+            StatusStore.save(CycleStatus.afterShowResult(
+                StatusStore.load(), image: image.path, entry: source.statusEntry(for: showKey),
+                rendered: rendered != nil, failure: failure, selectionError: selectionError,
+                shownOverride: shownOverride, stamped: stamp != nil, at: Date(),
+                next: deferredShowKey))
             var after = StateStore.load()
             if rendered != nil, failure == nil {
                 after.shownKey = showKey
@@ -2487,7 +2492,7 @@ func cmdCycle() throws {
         fail("\(error)")
     }
     // Says this cycler takes the cache lock; `storage clear-cache` refuses one that does not.
-    var lockStatus = StatusStore.load()
+    var lockStatus = CycleStatus.atStartup(StatusStore.load())
     lockStatus.cacheLockPid = Int(getpid())
     StatusStore.save(lockStatus)
 
