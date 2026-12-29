@@ -668,7 +668,7 @@ struct TileView: View {
         return nil
     }
 
-    private var accessibilityLabel: String {
+    var accessibilityLabel: String {
         WallpaperChoice.tileLabel(tile, canShow: actions.show, applying: isApplying, upNow: isCurrent)
     }
 
