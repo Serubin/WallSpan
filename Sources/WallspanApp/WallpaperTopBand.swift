@@ -353,9 +353,36 @@ struct ApplyingSpinner: View {
             if reduceMotion {
                 Image(systemName: "hourglass").font(.caption).foregroundStyle(.white)
             } else {
-                ProgressView().controlSize(.small).environment(\.colorScheme, .dark)
+                SpinnerTicks()
             }
         }
         .accessibilityHidden(true)
+    }
+}
+
+/// The 16pt spinner drawn in white; the AppKit one stays dim whatever the colour scheme.
+private struct SpinnerTicks: View {
+    private static let ticks = 12
+
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: 0.08)) { timeline in
+            let head = Int(timeline.date.timeIntervalSinceReferenceDate / 0.08) % Self.ticks
+            Canvas { context, size in
+                let center = CGPoint(x: size.width / 2, y: size.height / 2)
+                for tick in 0..<Self.ticks {
+                    let angle = Double(tick) / Double(Self.ticks) * 2 * .pi
+                    let (sin, cos) = (sin(angle), cos(angle))
+                    var path = Path()
+                    path.move(to: CGPoint(x: center.x + 3.5 * sin, y: center.y - 3.5 * cos))
+                    path.addLine(to: CGPoint(x: center.x + 7 * sin, y: center.y - 7 * cos))
+                    let behind = (head - tick + Self.ticks) % Self.ticks
+                    let alpha = 1 - 0.75 * Double(behind) / Double(Self.ticks - 1)
+                    context.stroke(
+                        path, with: .color(.white.opacity(alpha)),
+                        style: StrokeStyle(lineWidth: 1.6, lineCap: .round))
+                }
+            }
+            .frame(width: 16, height: 16)
+        }
     }
 }

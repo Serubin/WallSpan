@@ -22,10 +22,12 @@ final class ApplyingRenderTests: TimeLimitedTestCase {
     }
 
     private func host(_ fixture: ApplyingFixture, dark: Bool) -> NSWindow {
+        // The shot takes the content view only, which leaves out the window's own background.
         let controller = NSHostingController(
             rootView: WallpaperView(
                 library: fixture.library, route: WindowRoute(), settings: SettingsModel(),
-                onClose: {}))
+                onClose: {})
+                .background(Color(nsColor: .windowBackgroundColor)))
         controller.safeAreaRegions = []
         let window = Fixtures.offscreenWindow(
             contentRect: NSRect(x: 0, y: 0, width: 980, height: 812),
