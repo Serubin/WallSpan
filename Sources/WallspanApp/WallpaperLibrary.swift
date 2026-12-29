@@ -109,12 +109,17 @@ final class WallpaperLibrary: ObservableObject {
     /// True only while an action's CLI steps run, which is normally well under a second.
     @Published private(set) var busy = false
     @Published private(set) var notice: Notice?
-    /// What the user just chose to show, until the cycler says what it put up.
+    /// What the user just chose to show, until the cycler says what it put up. Only decisions
+    /// read it; what the window marks as up is `onScreenID`.
     @Published private(set) var shownID: String?
+    /// The wallpaper the window is waiting to see on screen, from the click until it is up.
+    @Published private(set) var applying: WallpaperChoice.Applying?
     /// Ticks the user just made, until the reload confirms them.
     @Published private(set) var pendingTicks: [String: Bool] = [:]
 
     var onDownloadChange: (() -> Void)?
+    /// Speaks a line for VoiceOver; the window sets it while it is open.
+    var onAnnounce: ((String) -> Void)?
     /// Asks the controller to re-read status, so the menu follows an action.
     var onRefresh: (() -> Void)?
     /// Asks the controller to republish Settings, which reads the storage state.
@@ -122,20 +127,38 @@ final class WallpaperLibrary: ObservableObject {
     var onLookAgain: (() -> Void)?
     var upgradeCommands: () -> [String] = { [] }
 
+    /// How long each wait lasts; tests pass shorter ones.
+    struct Timing {
+        /// How long after a change the window waits for the new wallpaper before it says so.
+        var pollSeconds: TimeInterval = 7
+        /// How long after a click the window keeps polling for a wallpaper that is still drawing.
+        /// It bounds the polling, not the render, which a multi-display dynamic one can outlast.
+        var drawingCapSeconds: TimeInterval = 300
+        var pollInterval: TimeInterval = 0.5
+        /// A wait that ends sooner announces only that the wallpaper is up.
+        var announceDelay: TimeInterval = 0.5
+    }
+
     private let queue: DispatchQueue
+    private let timing: Timing
     /// Not `queue`: the catalogue read and the sweep must not wait behind CLI calls.
     private let downloadQueue = DispatchQueue(label: "net.serubin.wallspan.catalogue", qos: .utility)
     private let downloader = SystemDownloader()
     private var transfer: SystemDownloader.Transfer?
     private var didSweepDownloads = false
     private var reloadGeneration = 0
-    /// Bumped by every action, so a poll left over from an earlier one reports nothing.
-    private var actionGeneration = 0
+    /// Bumped when a wait starts or ends, so a poll left over from an earlier one reports nothing.
+    private var waitGeneration = 0
+    /// What the notice line held when the current wait started; the wait clears it only if it
+    /// still holds that when the wallpaper is up.
+    private var staleNotice: Notice?
+    private var announcementToken = 0
     private var windowIsOpen = false
     private var loadedFolderKey: String?
 
-    init(queue: DispatchQueue) {
+    init(queue: DispatchQueue, timing: Timing = Timing()) {
         self.queue = queue
+        self.timing = timing
     }
 
     // MARK: - capabilities
@@ -198,12 +221,20 @@ final class WallpaperLibrary: ObservableObject {
             currentEntry: status?.currentEntry, tiles: tiles)
     }
 
+    /// The tile id of what is really on screen, read from `status` alone.
+    var onScreenID: String? {
+        WallpaperChoice.currentID(
+            showing: status?.showing, currentImage: status?.currentImage,
+            currentEntry: status?.currentEntry, tiles: tiles)
+    }
+
+    /// What is on screen, for the stage.
     var current: CurrentWallpaper? {
-        if let id = currentID, let tile = tiles.first(where: { $0.id == id }) {
+        if let id = onScreenID, let tile = tiles.first(where: { $0.id == id }) {
             return CurrentWallpaper(
                 name: tile.name, sources: [tile.thumbnailPath, tile.filePath].compactMap { $0 })
         }
-        if let id = currentID, id.hasPrefix("file:") {
+        if let id = onScreenID, id.hasPrefix("file:") {
             let path = String(id.dropFirst(5))
             return CurrentWallpaper(
                 name: URL(fileURLWithPath: path).lastPathComponent, sources: [path])
@@ -222,6 +253,10 @@ final class WallpaperLibrary: ObservableObject {
             (status?.skipped ?? []).map { ($0.entry, $0.problem) }, uniquingKeysWith: { a, _ in a })
     }
 
+    var nameLine: String {
+        WallpaperChoice.nameLine(onScreenName: current?.name, applying: applying)
+    }
+
     var statusLine: String { WallpaperChoice.statusLine(situation, intervalSeconds: intervalSeconds) }
 
     // MARK: - feeding
@@ -235,6 +270,7 @@ final class WallpaperLibrary: ObservableObject {
             return
         }
         self.resolution = resolution
+        endWaitForGood()
         storageState = resolution == nil ? .loading : (hasStorage ? .loading : .unsupported)
         storageNote = nil
         onStorageChange?()
@@ -256,6 +292,12 @@ final class WallpaperLibrary: ObservableObject {
         self.agent = agent
         self.layout = layout
         recomputeCycling()
+        if let applying, applying.kind == .show, let target = applying.target,
+           target == onScreenID {
+            // The new wallpaper is up: the mark and the indicator change in this one update.
+            waitGeneration += 1
+            finishWait(up: true)
+        }
         // A new folder or a change in what it holds, made from the menu or a terminal.
         if windowIsOpen, status != nil, folderKey != loadedFolderKey { reload() }
     }
@@ -299,7 +341,7 @@ final class WallpaperLibrary: ObservableObject {
     func windowDidClose() {
         windowIsOpen = false
         // Any wait for the cycler ends with the window.
-        actionGeneration += 1
+        endWaitForGood()
         shownID = nil
         ThumbnailLoader.shared.purge()
     }
@@ -488,7 +530,8 @@ final class WallpaperLibrary: ObservableObject {
     /// `onFailure` is for a caller with no notice line to read, such as the menu: it gets the
     /// text of a blocked or failed action, which the window's notice shows as well.
     func setWallspan(_ on: Bool, onFailure: ((String) -> Void)? = nil) {
-        run(WallpaperChoice.setWallspan(on, situation), onFailure: onFailure)
+        run(WallpaperChoice.setWallspan(on, situation), intent: on ? .turnOn : .turnOff,
+            onFailure: onFailure)
     }
     func setRotate(_ on: Bool, onFailure: ((String) -> Void)? = nil) {
         run(WallpaperChoice.setRotate(on, situation), onFailure: onFailure)
@@ -506,10 +549,11 @@ final class WallpaperLibrary: ObservableObject {
     }
 
     private func run(
-        _ decision: WallpaperChoice.Decision, onFailure: ((String) -> Void)? = nil
+        _ decision: WallpaperChoice.Decision, intent: WallpaperChoice.Intent = .none,
+        onFailure: ((String) -> Void)? = nil
     ) {
         switch decision {
-        case .run(let change): start(change, onFailure: onFailure)
+        case .run(let change): start(change, intent: intent, onFailure: onFailure)
         case .blocked(let why):
             guard !why.isEmpty else { return }
             notice = .failure(why)
@@ -519,21 +563,55 @@ final class WallpaperLibrary: ObservableObject {
 
     // MARK: - running a change
 
+    /// What `finish` needs to carry on a change's wait.
+    private struct Run {
+        var plan: WallpaperChoice.WaitPlan
+        var wait: Int
+        var startID: String?
+        var outgoingName: String
+        var leaving: String?
+    }
+
     /// One action at a time on the CLI queue, its steps in order; the first failure stops it.
     private func start(
         _ change: WallpaperChoice.Change, leaving: String? = nil, next: String? = nil,
-        onFailure: ((String) -> Void)? = nil
+        intent: WallpaperChoice.Intent = .none, onFailure: ((String) -> Void)? = nil
     ) {
         guard !busy, let resolution else { return }
+        var plan = WallpaperChoice.waitPlan(
+            change: change, leaving: leaving, onScreenID: onScreenID, tiles: tiles, intent: intent)
+        // Only an open window has anyone to show the wait to; a menu action then polls nothing.
+        if !windowIsOpen, case .start = plan.effect { plan = .init(effect: .keep, after: .none) }
         busy = true
-        notice = nil
-        actionGeneration += 1
-        let generation = actionGeneration
+        var starts = false
+        switch plan.effect {
+        case .start(let indicator):
+            starts = true
+            waitGeneration += 1
+            staleNotice = notice
+            setApplying(indicator)
+        case .end:
+            waitGeneration += 1
+            finishWait()
+        case .keep:
+            break
+        }
+        // The notice a wait replaces stays until the wait ends, so the window doesn't move.
+        if !starts { notice = nil }
+        let run = Run(
+            plan: plan, wait: waitGeneration, startID: onScreenID,
+            outgoingName: current?.name ?? "the current wallpaper", leaving: leaving)
         if let edit = change.rotationEdit { pendingTicks[edit.id] = edit.joins }
-        shownID = change.shows ?? (leaving != nil ? next : nil)
+        // A change that leaves a wait alone leaves what it is waiting for alone too.
+        switch plan.effect {
+        case .start: shownID = change.shows ?? (leaving != nil ? next : nil)
+        case .end: shownID = nil
+        case .keep: break
+        }
 
         let runner = resolution.runner
         let tiles = self.tiles
+        let timing = self.timing
         queue.async { [weak self] in
             var failure: (index: Int, error: String)?
             for (index, step) in change.steps.enumerated() {
@@ -543,62 +621,114 @@ final class WallpaperLibrary: ObservableObject {
                     break
                 }
                 if let id = step.leaves,
-                   !Self.waitUntilLeft(id, runner: runner, tiles: tiles) {
+                   !Self.waitUntilLeft(id, runner: runner, tiles: tiles, timing: timing) {
                     failure = (index, "Wallspan hasn't moved on yet.")
                     break
                 }
             }
             DispatchQueue.main.async {
                 self?.finish(
-                    change, failure: failure, generation: generation, runner: runner,
-                    leaving: leaving, onFailure: onFailure)
+                    change, failure: failure, run: run, runner: runner, onFailure: onFailure)
             }
         }
     }
 
     private func finish(
-        _ change: WallpaperChoice.Change, failure: (index: Int, error: String)?,
-        generation: Int, runner: CLIRunner, leaving: String?, onFailure: ((String) -> Void)?
+        _ change: WallpaperChoice.Change, failure: (index: Int, error: String)?, run: Run,
+        runner: CLIRunner, onFailure: ((String) -> Void)?
     ) {
         busy = false
         onRefresh?()
         let changedStorage = change.steps.contains { $0.arguments.starts(with: ["storage"]) }
+        var keeps = false
+        if case .keep = run.plan.effect { keeps = true }
         if let failure {
             let text = WallpaperChoice.report(change, failedAt: failure.index, error: failure.error)
+            if !keeps {
+                // What is up is whatever the cycler says, not what was asked for.
+                shownID = nil
+                if run.wait == waitGeneration { finishWait(replacement: .failure(text)) }
+            }
             notice = .failure(text)
             onFailure?(text)
             pendingTicks = [:]
-            // What is up is whatever the cycler says, not what was asked for.
-            shownID = nil
             reload()
             return
         }
         if changedStorage { refreshStorage() }
         reload()
-        if let key = change.shows {
+        let now = Date()
+        let deadline = now.addingTimeInterval(timing.pollSeconds)
+        let cap = now.addingTimeInterval(timing.drawingCapSeconds)
+        switch run.plan.after {
+        case .show(let key):
             let name = tiles.first { $0.id == key }?.name ?? key
-            poll(key: key, name: name, generation: generation, runner: runner,
-                 deadline: Date().addingTimeInterval(Self.pollSeconds),
-                 cap: Date().addingTimeInterval(Self.drawingCapSeconds), restarted: false)
-        } else if let id = leaving {
-            pollLeaving(id: id, generation: generation, runner: runner,
-                        deadline: Date().addingTimeInterval(Self.pollSeconds))
+            poll(key: key, name: name, wait: run.wait, runner: runner, deadline: deadline,
+                 cap: cap, restarted: false)
+        case .settle(let mustChange):
+            pollSettle(run, mustChange: mustChange, runner: runner, deadline: deadline, cap: cap,
+                       sawDrawing: false)
+        case .endInFinish:
+            if run.wait == waitGeneration { finishWait() }
+        case .none:
+            break
         }
+    }
+
+    // MARK: - the indicator
+
+    /// Sets what the window shows as being applied, and says so to VoiceOver. A start is held
+    /// back, and dropped if the wait ends first, so a quick change announces only that it is up.
+    private func setApplying(_ new: WallpaperChoice.Applying?, up: Bool = false) {
+        let old = applying
+        guard old != new else { return }
+        applying = new
+        let text = WallpaperChoice.applyingAnnouncement(
+            from: old, to: new, onScreenName: up ? current?.name : nil)
+        // A phase change says nothing, so it leaves a held start announcement alone.
+        if text != nil || new == nil { announcementToken += 1 }
+        guard let text else { return }
+        if old == nil {
+            let token = announcementToken
+            DispatchQueue.main.asyncAfter(deadline: .now() + timing.announceDelay) { [weak self] in
+                guard let self, token == self.announcementToken else { return }
+                self.onAnnounce?(text)
+            }
+        } else {
+            onAnnounce?(text)
+        }
+    }
+
+    /// Ends the wait: the indicator and `shownID` go, and the notice is the wait's own, or the
+    /// one the click left behind is cleared. A notice something else wrote stays.
+    private func finishWait(up: Bool = false, replacement: Notice? = nil) {
+        shownID = nil
+        setApplying(nil, up: up)
+        if let replacement {
+            notice = replacement
+        } else if notice != nil, notice == staleNotice {
+            notice = nil
+        }
+        staleNotice = nil
+    }
+
+    /// Window close and a change of binary: nothing is waited for any more.
+    private func endWaitForGood() {
+        waitGeneration += 1
+        setApplying(nil)
+        staleNotice = nil
     }
 
     // MARK: - waiting for the cycler
 
-    private static let pollSeconds: TimeInterval = 7
-    /// How long after a click the window keeps polling for a wallpaper that is still drawing.
-    /// It bounds the polling, not the render, which a multi-display dynamic one can outlast.
-    private static let drawingCapSeconds: TimeInterval = 300
-
     /// Blocks the CLI queue, which the action holds anyway, until `status` no longer has `id`
     /// up, or the poll window ends.
-    private static func waitUntilLeft(_ id: String, runner: CLIRunner, tiles: [WallpaperChoice.Tile]) -> Bool {
-        let deadline = Date().addingTimeInterval(pollSeconds)
+    private static func waitUntilLeft(
+        _ id: String, runner: CLIRunner, tiles: [WallpaperChoice.Tile], timing: Timing
+    ) -> Bool {
+        let deadline = Date().addingTimeInterval(timing.pollSeconds)
         while Date() < deadline {
-            Thread.sleep(forTimeInterval: 0.5)
+            Thread.sleep(forTimeInterval: timing.pollInterval)
             if let status = try? runner.status(), WallpaperChoice.hasLeft(
                 id, showing: status.showing, currentImage: status.currentImage,
                 currentEntry: status.currentEntry, tiles: tiles) {
@@ -610,25 +740,21 @@ final class WallpaperLibrary: ObservableObject {
 
     /// Polls `status` until the cycler reports what was shown, deciding at each step through
     /// `WallpaperChoice.showPollStep`. It holds nothing, so the user can click again at once; a
-    /// newer action makes this one report nothing.
+    /// newer wait makes this one report nothing.
     private func poll(
-        key: String, name: String, generation: Int, runner: CLIRunner, deadline: Date,
+        key: String, name: String, wait: Int, runner: CLIRunner, deadline: Date,
         cap: Date, restarted: Bool
     ) {
-        queue.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+        queue.asyncAfter(deadline: .now() + timing.pollInterval) { [weak self] in
             let status = try? runner.status()
             let agent = try? runner.agent()
             DispatchQueue.main.async {
-                guard let self, generation == self.actionGeneration,
+                guard let self, wait == self.waitGeneration,
                       runner.binary == self.resolution?.url else { return }
                 if let status { self.status = status }
                 if let agent { self.agent = agent }
                 self.recomputeCycling()
-                let up = status.map {
-                    WallpaperChoice.currentID(
-                        showing: $0.showing, currentImage: $0.currentImage,
-                        currentEntry: $0.currentEntry, tiles: self.tiles) == key
-                } ?? false
+                let up = status != nil && self.onScreenID == key
                 let now = Date()
                 let step = WallpaperChoice.showPollStep(
                     up: up, pastDeadline: now >= deadline, pastCap: now >= cap,
@@ -637,32 +763,32 @@ final class WallpaperLibrary: ObservableObject {
                     skippedProblem: self.skipped[key], restarted: restarted, name: name,
                     lastError: status?.lastError)
                 let again = {
-                    self.poll(key: key, name: name, generation: generation, runner: runner,
+                    self.poll(key: key, name: name, wait: wait, runner: runner,
                               deadline: deadline, cap: cap, restarted: restarted)
                 }
                 switch step {
                 case .done:
                     self.shownID = nil
-                    self.clearDrawingNotice(name)
+                    self.finishWait(up: true)
                     self.onRefresh?()
                     self.reload()
                 case .keepPolling:
                     again()
                 case .keepPollingDrawing:
-                    self.notice = .info(Self.drawingNotice(name))
+                    self.setPhase(.stillDrawing)
                     again()
                 case .restart:
-                    self.restartAgent(key: key, name: name, generation: generation,
-                                      runner: runner, cap: cap)
+                    self.setPhase(.restarting)
+                    self.restartAgent(key: key, name: name, wait: wait, runner: runner, cap: cap)
                 case .stillDrawing:
                     self.shownID = nil
-                    self.notice = .info(
-                        "Wallspan is still drawing \(name); it goes up when it's done.")
+                    self.finishWait(replacement: .info(
+                        "Wallspan is still drawing \(name); it goes up when it's done."))
                     self.onRefresh?()
                     self.reload()
                 case .report(let text):
                     self.shownID = nil
-                    self.notice = .failure(text)
+                    self.finishWait(replacement: .failure(text))
                     self.onRefresh?()
                     self.reload()
                 }
@@ -670,66 +796,103 @@ final class WallpaperLibrary: ObservableObject {
         }
     }
 
-    private static func drawingNotice(_ name: String) -> String { "Still drawing \(name)…" }
-
-    private func clearDrawingNotice(_ name: String) {
-        if notice == .info(Self.drawingNotice(name)) { notice = nil }
+    private func setPhase(_ phase: WallpaperChoice.Applying.Phase) {
+        guard var current = applying, current.phase != phase else { return }
+        current.phase = phase
+        setApplying(current)
     }
 
-    /// Polls `status` for up to 7 s until the cycler has put something other than `id` up.
-    private func pollLeaving(id: String, generation: Int, runner: CLIRunner, deadline: Date) {
-        queue.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+    /// Polls `status` for a change with no key to wait for, until the screen has changed,
+    /// drawing has stopped, or the poll window ends.
+    private func pollSettle(
+        _ run: Run, mustChange: Bool, runner: CLIRunner, deadline: Date, cap: Date,
+        sawDrawing: Bool
+    ) {
+        queue.asyncAfter(deadline: .now() + timing.pollInterval) { [weak self] in
             let status = try? runner.status()
             DispatchQueue.main.async {
-                guard let self, generation == self.actionGeneration,
+                guard let self, run.wait == self.waitGeneration,
                       runner.binary == self.resolution?.url else { return }
                 if let status { self.status = status }
-                let left = status.map {
-                    WallpaperChoice.hasLeft(
-                        id, showing: $0.showing, currentImage: $0.currentImage,
-                        currentEntry: $0.currentEntry, tiles: self.tiles)
-                } ?? false
-                if left {
-                    self.shownID = nil
-                } else if Date() < deadline {
-                    self.pollLeaving(id: id, generation: generation, runner: runner, deadline: deadline)
-                    return
-                } else {
-                    self.shownID = nil
-                    let name = self.tiles.first { $0.id == id }?.name ?? id
-                    var text = "Wallspan hasn't moved on from \(name) yet."
-                    if let error = status?.lastError { text += " \(error)" }
-                    self.notice = .failure(text)
+                self.recomputeCycling()
+                let drawingNow = status?.drawing != nil
+                let drawingTile = WallpaperChoice.drawingTileID(
+                    drawing: status?.drawing, tiles: self.tiles)
+                let now = Date()
+                let step = WallpaperChoice.settlePollStep(
+                    startID: run.startID, nowID: self.onScreenID, drawingTile: drawingTile,
+                    drawing: drawingNow, sawDrawing: sawDrawing, pastDeadline: now >= deadline,
+                    pastCap: now >= cap, mustChange: mustChange, outgoingName: run.outgoingName,
+                    lastError: status?.lastError)
+                let again = {
+                    self.pollSettle(run, mustChange: mustChange, runner: runner,
+                                    deadline: deadline, cap: cap,
+                                    sawDrawing: sawDrawing || drawingNow)
                 }
-                self.onRefresh?()
-                self.reload()
+                switch step {
+                case .done:
+                    self.finishWait(up: true)
+                    self.onRefresh?()
+                    self.reload()
+                case .keep(let target):
+                    self.showSettling(target, phase: .applying, drawing: drawingNow)
+                    again()
+                case .keepDrawing(let target):
+                    self.showSettling(target, phase: .stillDrawing, drawing: drawingNow)
+                    again()
+                case .quietEnd:
+                    self.finishWait()
+                    self.onRefresh?()
+                    self.reload()
+                case .stillDrawing:
+                    let name = self.applying?.name
+                        ?? drawingTile.flatMap { id in self.tiles.first { $0.id == id }?.name }
+                        ?? "a wallpaper"
+                    self.finishWait(replacement: .info(
+                        "Wallspan is still drawing \(name); it goes up when it's done."))
+                    self.onRefresh?()
+                    self.reload()
+                case .report(let text):
+                    self.finishWait(replacement: .failure(text))
+                    self.onRefresh?()
+                    self.reload()
+                }
             }
         }
+    }
+
+    /// Turning Wallspan on shows nothing until it is seen drawing; the others already show.
+    private func showSettling(
+        _ target: String?, phase: WallpaperChoice.Applying.Phase, drawing: Bool
+    ) {
+        guard drawing || applying != nil else { return }
+        let name = target.flatMap { id in tiles.first { $0.id == id }?.name }
+        setApplying(.init(target: target, name: name, phase: phase, kind: .other))
     }
 
     /// An agent that predates `show` never sets `showing`; it is restarted once, then the
     /// message names what to do.
     private func restartAgent(
-        key: String, name: String, generation: Int, runner: CLIRunner, cap: Date
+        key: String, name: String, wait: Int, runner: CLIRunner, cap: Date
     ) {
         let own = cycling.agentOnNewerBinary && cycling.agentProgramExists
             ? cycling.agentProgram : nil
         let binary = own ?? cycling.resolvedBinary
-        notice = .info("Restarting Wallspan…")
         queue.async { [weak self] in
             var failure: String?
             do { try runner.run(["agent", "install", "--binary", binary], timeout: 60) } catch {
                 failure = error.localizedDescription
             }
             DispatchQueue.main.async {
-                guard let self, generation == self.actionGeneration else { return }
+                guard let self, wait == self.waitGeneration else { return }
                 if let failure {
                     self.shownID = nil
-                    self.notice = .failure("Couldn't restart Wallspan: \(failure)")
+                    self.finishWait(replacement: .failure("Couldn't restart Wallspan: \(failure)"))
                 } else {
-                    self.poll(key: key, name: name, generation: generation, runner: runner,
-                              deadline: Date().addingTimeInterval(Self.pollSeconds), cap: cap,
-                              restarted: true)
+                    self.setPhase(.applying)
+                    self.poll(key: key, name: name, wait: wait, runner: runner,
+                              deadline: Date().addingTimeInterval(self.timing.pollSeconds),
+                              cap: cap, restarted: true)
                 }
             }
         }

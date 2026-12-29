@@ -802,6 +802,18 @@ enum WallpaperChoice {
             remove: canRemove)
     }
 
+    /// What VoiceOver reads for a tile.
+    static func tileLabel(_ tile: Tile, canShow: Bool, applying: Bool, upNow: Bool) -> String {
+        var parts = [canShow ? "Show \(tile.name) now" : tile.name]
+        if let follows = tile.follows { parts.append(follows.badge) } else if tile.isDynamic {
+            parts.append("Dynamic")
+        }
+        if tile.availability == .notDownloaded { parts.append("not downloaded") }
+        if applying { parts.append("applying") }
+        if upNow { parts.append("up now") }
+        return parts.joined(separator: ", ")
+    }
+
     // MARK: - what a tile shows over its picture
 
     /// What sits on the bottom of a tile's picture while the wallpaper is not downloaded.
@@ -895,6 +907,162 @@ enum WallpaperChoice {
         }
         if let lastError { text += " \(lastError)" }
         return .report(text)
+    }
+
+    // MARK: - applying a wallpaper
+
+    /// A wallpaper the window is waiting to see on screen.
+    struct Applying: Equatable {
+        enum Phase: Equatable { case applying, stillDrawing, restarting }
+        enum Kind: Equatable { case show, other }
+
+        /// The tile being drawn; nil while the app does not know which.
+        var target: String?
+        var name: String?
+        var phase: Phase = .applying
+        var kind: Kind
+    }
+
+    /// What a change asks of the wait, beyond what its steps say.
+    enum Intent: Equatable {
+        case none, turnOn, turnOff
+    }
+
+    enum WaitEffect: Equatable {
+        case keep, end
+        /// Nil starts a wait with no indicator, for turning Wallspan on.
+        case start(Applying?)
+    }
+
+    enum WaitAfter: Equatable {
+        case none
+        case show(String)
+        case settle(mustChange: Bool)
+        /// The change's own `leaves` step already waited; `finish` ends the wait.
+        case endInFinish
+    }
+
+    struct WaitPlan: Equatable {
+        var effect: WaitEffect
+        var after: WaitAfter
+    }
+
+    /// What starting `change` does to the wait for the cycler, decided before it runs so the
+    /// indicator shows at the click. `leaving` is the wallpaper an untick takes out while it is up.
+    static func waitPlan(
+        change: Change, leaving: String?, onScreenID: String?, tiles: [Tile], intent: Intent = .none
+    ) -> WaitPlan {
+        let keep = WaitPlan(effect: .keep, after: .none)
+        let plain = Applying(kind: .other)
+        switch intent {
+        case .turnOff:
+            return WaitPlan(effect: .end, after: .none)
+        case .turnOn:
+            guard !change.steps.isEmpty else { return keep }
+            return WaitPlan(effect: .start(nil), after: .settle(mustChange: false))
+        case .none:
+            break
+        }
+        if let key = change.shows {
+            guard key != onScreenID else { return WaitPlan(effect: .end, after: .none) }
+            let name = tiles.first { $0.id == key }?.name
+            return WaitPlan(
+                effect: .start(Applying(target: key, name: name, kind: .show)), after: .show(key))
+        }
+        if let leaves = change.steps.compactMap(\.leaves).first {
+            guard leaves == onScreenID else { return keep }
+            return WaitPlan(effect: .start(plain), after: .endInFinish)
+        }
+        if change.steps.contains(where: { $0.arguments == ["next"] }) {
+            return WaitPlan(effect: .start(plain), after: .settle(mustChange: true))
+        }
+        if let leaving, leaving == onScreenID {
+            return WaitPlan(effect: .start(plain), after: .settle(mustChange: true))
+        }
+        return keep
+    }
+
+    /// The tile `status.drawing` names. The cycler reports its own renders as `file:<path>`,
+    /// built-ins included; only a show uses the `system:<name>` key.
+    static func drawingTileID(drawing: String?, tiles: [Tile]) -> String? {
+        guard let drawing, !drawing.isEmpty else { return nil }
+        if drawing.hasPrefix("system:") {
+            return tiles.contains { $0.id == drawing } ? drawing : nil
+        }
+        guard drawing.hasPrefix("file:") else { return nil }
+        let path = normalized(String(drawing.dropFirst(5)))
+        if let found = tiles.first(where: { $0.filePath.map(normalized) == path }) { return found.id }
+        return tiles.first { $0.id == "file:\(path)" }?.id
+    }
+
+    enum SettleStep: Equatable {
+        case done
+        case keep(target: String?)
+        case keepDrawing(target: String?)
+        /// Turning on drew nothing, which is fine: no report.
+        case quietEnd
+        /// The cap passed with the agent still drawing.
+        case stillDrawing
+        case report(String)
+    }
+
+    /// Decides the poll for a change that has no key to wait for: Next, an untick of what is
+    /// up, turning Wallspan on. `sawDrawing` is whether any earlier poll of this wait saw
+    /// `drawing` set.
+    static func settlePollStep(
+        startID: String?, nowID: String?, drawingTile: String?, drawing: Bool, sawDrawing: Bool,
+        pastDeadline: Bool, pastCap: Bool, mustChange: Bool, outgoingName: String, lastError: String?
+    ) -> SettleStep {
+        if drawing {
+            if pastCap { return .stillDrawing }
+            return pastDeadline ? .keepDrawing(target: drawingTile) : .keep(target: drawingTile)
+        }
+        if nowID != startID { return .done }
+        if !mustChange {
+            if sawDrawing { return .done }
+            return pastDeadline ? .quietEnd : .keep(target: nil)
+        }
+        if pastDeadline || (sawDrawing && lastError != nil) {
+            var text = "Wallspan hasn't moved on from \(outgoingName) yet."
+            if let lastError { text += " \(lastError)" }
+            return .report(text)
+        }
+        return .keep(target: nil)
+    }
+
+    /// The name line over the stage: what is on screen, or what the window is waiting for.
+    static func nameLine(onScreenName: String?, applying: Applying?) -> String {
+        guard let applying else { return onScreenName ?? "No wallpaper yet" }
+        switch applying.phase {
+        case .restarting: return "Restarting Wallspan…"
+        case .stillDrawing: return applying.name.map { "Still drawing \($0)…" } ?? "Still drawing…"
+        case .applying: return applying.name.map { "Applying \($0)…" } ?? "Applying…"
+        }
+    }
+
+    /// What VoiceOver hears when the wait changes from `from` to `to`. `onScreenName` is the
+    /// wallpaper now up, and only for a wait that ended with it up; a refused wait, or one the
+    /// app stopped waiting for, passes nil and announces nothing.
+    static func applyingAnnouncement(
+        from: Applying?, to: Applying?, onScreenName: String?
+    ) -> String? {
+        switch (from, to) {
+        case (nil, let started?):
+            return "Applying \(started.name ?? "a new wallpaper")"
+        case (_?, nil):
+            return onScreenName.map { "\($0) is up" }
+        case (let old?, let new?):
+            guard let target = new.target, old.target != nil, old.target != target else { return nil }
+            return "Applying \(new.name ?? "a new wallpaper")"
+        case (nil, nil):
+            return nil
+        }
+    }
+
+    /// True while `tile` is the one being drawn and is not yet on screen, so the indicator
+    /// and the up-now mark are never on one tile.
+    static func tileApplying(tile: Tile, applying: Applying?, onScreenID: String?) -> Bool {
+        applying?.target == tile.id && onScreenID != tile.id
     }
 
     // MARK: - the stage

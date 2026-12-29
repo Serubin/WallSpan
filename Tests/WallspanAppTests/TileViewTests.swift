@@ -27,8 +27,8 @@ final class TileViewTests: XCTestCase {
             download: download, argument: "system:\(name)", canTick: true)
     }
 
-    private func height(_ tile: WallpaperChoice.Tile) -> CGFloat {
-        let library = WallpaperLibrary(queue: DispatchQueue(label: "test"))
+    private func height(_ tile: WallpaperChoice.Tile, library: WallpaperLibrary? = nil) -> CGFloat {
+        let library = library ?? WallpaperLibrary(queue: DispatchQueue(label: "test"))
         let host = NSHostingView(rootView: Harness(tile: tile, library: library))
         return host.fittingSize.height
     }
@@ -45,6 +45,20 @@ final class TileViewTests: XCTestCase {
         for (name, state) in states {
             XCTAssertEqual(height(state), ready, accuracy: 0.5, "\(name) changed the tile's height")
         }
+    }
+
+    func testATileKeepsItsHeightWhileItIsBeingApplied() throws {
+        let fixture = try ApplyingFixture()
+        defer { fixture.remove() }
+        try fixture.open()
+        let dunes = fixture.tile("Dunes")
+        let ready = height(dunes, library: fixture.library)
+        XCTAssertGreaterThan(ready, 100)
+        fixture.library.click(dunes)
+        XCTAssertEqual(fixture.library.applying?.target, dunes.id)
+        XCTAssertEqual(height(dunes, library: fixture.library), ready, accuracy: 0.5,
+                       "the applying overlay changed the tile's height")
+        fixture.library.windowDidClose()
     }
 
     func testTheWindowNamesABuiltInByItsNameNotItsFileID() throws {

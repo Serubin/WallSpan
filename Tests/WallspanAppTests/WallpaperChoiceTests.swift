@@ -1056,4 +1056,219 @@ final class WallpaperChoiceTests: XCTestCase {
         XCTAssertEqual(pollStep(loaded: false), .report("Wallspan hasn't put Dunes up yet."))
         XCTAssertEqual(pollStep(running: false), .report("Wallspan hasn't put Dunes up yet."))
     }
+
+    // MARK: - applying a wallpaper
+
+    private func plan(
+        _ decision: C.Decision, leaving: String? = nil, onScreen: String? = "system:Sonoma",
+        in s: C.Situation, intent: C.Intent = .none
+    ) -> C.WaitPlan {
+        C.waitPlan(change: decision.change!, leaving: leaving, onScreenID: onScreen,
+                   tiles: s.tiles, intent: intent)
+    }
+
+    private var applyingSituation: C.Situation {
+        removable(selection: selection(stored("Mine", "Sonoma", "Dune")), current: "system:Mine")
+    }
+
+    func testAClickOnAnotherWallpaperStartsAShowWaitWithItsName() {
+        let s = applyingSituation
+        let dune = tile("system:Dune", in: s)
+        XCTAssertEqual(
+            plan(C.click(dune, s), in: s),
+            C.WaitPlan(effect: .start(C.Applying(target: "system:Dune", name: "Dune", kind: .show)),
+                       after: .show("system:Dune")))
+    }
+
+    func testAClickOnTheWallpaperOnScreenEndsTheWaitWithNoIndicator() {
+        let s = applyingSituation
+        let sonoma = tile("system:Sonoma", in: s)
+        XCTAssertEqual(plan(C.click(sonoma, s), onScreen: "system:Sonoma", in: s),
+                       C.WaitPlan(effect: .end, after: .none))
+    }
+
+    func testNextAndAnUntickOfWhatIsUpSettleUntilTheScreenChanges() {
+        let s = applyingSituation
+        let plain = C.Applying(kind: .other)
+        let settle = C.WaitPlan(effect: .start(plain), after: .settle(mustChange: true))
+        XCTAssertEqual(plan(C.next(s), in: s), settle)
+        let untick = C.untick("system:Sonoma", s)
+        XCTAssertEqual(plan(untick, leaving: "system:Sonoma", in: s), settle)
+        // An untick of one that is not on screen is no wait of its own.
+        XCTAssertEqual(plan(untick, leaving: "system:Mine", in: s),
+                       C.WaitPlan(effect: .keep, after: .none))
+        XCTAssertEqual(plan(untick, in: s), C.WaitPlan(effect: .keep, after: .none))
+    }
+
+    func testRemovingWhatIsUpEndsInFinishAndAnotherOneIsNoWait() {
+        let s = applyingSituation
+        XCTAssertEqual(
+            plan(C.remove(tile("system:Mine", in: s), s), onScreen: "system:Mine", in: s),
+            C.WaitPlan(effect: .start(C.Applying(kind: .other)), after: .endInFinish))
+        XCTAssertEqual(
+            plan(C.remove(tile("system:Mine", in: s), s), onScreen: "system:Sonoma", in: s),
+            C.WaitPlan(effect: .keep, after: .none))
+    }
+
+    func testTurningWallspanOnStartsAWaitWithNoIndicatorAndOffEndsIt() {
+        let s = situation(selection: selection(stored("Sonoma")), cycling: off)
+        let on = C.setWallspan(true, s)
+        XCTAssertFalse(on.change!.steps.isEmpty)
+        XCTAssertEqual(plan(on, in: s, intent: .turnOn),
+                       C.WaitPlan(effect: .start(nil), after: .settle(mustChange: false)))
+        // The same agent install, asked for as a restart, is no wait.
+        XCTAssertEqual(plan(on, in: s), C.WaitPlan(effect: .keep, after: .none))
+        let live = applyingSituation
+        XCTAssertEqual(plan(C.setWallspan(false, live), in: live, intent: .turnOff),
+                       C.WaitPlan(effect: .end, after: .none))
+    }
+
+    func testTickRotateIntervalAndFolderChangesLeaveAWaitAlone() {
+        let s = applyingSituation
+        let keep = C.WaitPlan(effect: .keep, after: .none)
+        XCTAssertEqual(plan(C.tick(tile("system:Bundled", in: s), s), in: s), keep)
+        XCTAssertEqual(plan(C.setRotate(false, s), in: s), keep)
+        XCTAssertEqual(plan(C.setInterval("5m", s), in: s), keep)
+        XCTAssertEqual(plan(C.setWholeFolder(true, s), in: s), keep)
+        XCTAssertEqual(
+            C.waitPlan(change: C.setFolder("/P"), leaving: nil, onScreenID: nil, tiles: s.tiles), keep)
+    }
+
+    func testDrawingTileIDReadsTheCyclersFileKeysAndTheShowKey() {
+        let s = situation(
+            [wallpaper("Sonoma", path: "/System/Sonoma.heic"), Self.wallpaperStatic("Dune")],
+            folder: ["/P/a.png"])
+        XCTAssertEqual(C.drawingTileID(drawing: "system:Dune", tiles: s.tiles), "system:Dune")
+        XCTAssertNil(C.drawingTileID(drawing: "system:Gone", tiles: s.tiles))
+        // The cycler names a built-in by its file, in any spelling of the path.
+        XCTAssertEqual(C.drawingTileID(drawing: "file:/System/Sonoma.heic", tiles: s.tiles),
+                       "system:Sonoma")
+        XCTAssertEqual(C.drawingTileID(drawing: "file:/System//./Sonoma.heic", tiles: s.tiles),
+                       "system:Sonoma")
+        XCTAssertEqual(C.drawingTileID(drawing: "file:/P/./a.png", tiles: s.tiles), "file:/P/a.png")
+        XCTAssertNil(C.drawingTileID(drawing: "file:/elsewhere.png", tiles: s.tiles))
+        XCTAssertNil(C.drawingTileID(drawing: "other:thing", tiles: s.tiles))
+        XCTAssertNil(C.drawingTileID(drawing: "", tiles: s.tiles))
+        XCTAssertNil(C.drawingTileID(drawing: nil, tiles: s.tiles))
+    }
+
+    private func settle(
+        start: String? = "system:Sonoma", now: String? = "system:Sonoma", tile: String? = nil,
+        drawing: Bool = false, saw: Bool = false, pastDeadline: Bool = false, pastCap: Bool = false,
+        mustChange: Bool = true, error: String? = nil
+    ) -> C.SettleStep {
+        C.settlePollStep(
+            startID: start, nowID: now, drawingTile: tile, drawing: drawing, sawDrawing: saw,
+            pastDeadline: pastDeadline, pastCap: pastCap, mustChange: mustChange,
+            outgoingName: "Sonoma", lastError: error)
+    }
+
+    func testASettleWaitIsDoneOnceDrawingStopsAndTheScreenChanged() {
+        XCTAssertEqual(settle(now: "system:Dune"), .done)
+        XCTAssertEqual(settle(now: nil), .done)
+        // Still drawing keeps it open even when the screen already changed.
+        XCTAssertEqual(settle(now: "system:Dune", tile: "system:Big Sur", drawing: true),
+                       .keep(target: "system:Big Sur"))
+    }
+
+    func testTurningOnIsDoneWhenItRedrewTheSameWallpaper() {
+        XCTAssertEqual(settle(drawing: false, saw: true, mustChange: false), .done)
+        XCTAssertEqual(settle(drawing: false, saw: true, mustChange: true), .keep(target: nil))
+    }
+
+    func testASettleWaitKeepsPollingAndNamesWhatIsDrawn() {
+        XCTAssertEqual(settle(), .keep(target: nil))
+        XCTAssertEqual(settle(tile: "system:Dune", drawing: true), .keep(target: "system:Dune"))
+        XCTAssertEqual(settle(tile: "system:Dune", drawing: true, pastDeadline: true),
+                       .keepDrawing(target: "system:Dune"))
+        XCTAssertEqual(settle(tile: nil, drawing: true, pastDeadline: true), .keepDrawing(target: nil))
+    }
+
+    func testTurningOnThatDrewNothingEndsQuietly() {
+        XCTAssertEqual(settle(mustChange: false), .keep(target: nil))
+        XCTAssertEqual(settle(pastDeadline: true, mustChange: false), .quietEnd)
+    }
+
+    func testNextThatDidNotMoveReportsAfterTheDeadline() {
+        XCTAssertEqual(settle(pastDeadline: true),
+                       .report("Wallspan hasn't moved on from Sonoma yet."))
+        XCTAssertEqual(settle(pastDeadline: true, error: "No room."),
+                       .report("Wallspan hasn't moved on from Sonoma yet. No room."))
+    }
+
+    func testAFailedRenderReportsAtOnceWithItsError() {
+        XCTAssertEqual(settle(saw: true, error: "No room."),
+                       .report("Wallspan hasn't moved on from Sonoma yet. No room."))
+        // An old error alone, with nothing drawn, waits for the deadline.
+        XCTAssertEqual(settle(error: "Old."), .keep(target: nil))
+    }
+
+    func testTheCapStopsAWaitThatIsStillDrawing() {
+        XCTAssertEqual(settle(tile: "system:Dune", drawing: true, pastDeadline: true, pastCap: true),
+                       .stillDrawing)
+        // The cap says nothing when nothing is drawing.
+        XCTAssertEqual(settle(pastDeadline: true, pastCap: true),
+                       .report("Wallspan hasn't moved on from Sonoma yet."))
+    }
+
+    func testTheNameLineSaysWhatIsHappening() {
+        func line(_ applying: C.Applying?) -> String {
+            C.nameLine(onScreenName: "Sonoma", applying: applying)
+        }
+        XCTAssertEqual(line(nil), "Sonoma")
+        XCTAssertEqual(C.nameLine(onScreenName: nil, applying: nil), "No wallpaper yet")
+        let dunes = C.Applying(target: "system:Dunes", name: "Dunes", kind: .show)
+        XCTAssertEqual(line(dunes), "Applying Dunes…")
+        XCTAssertEqual(line(C.Applying(kind: .other)), "Applying…")
+        var slow = dunes
+        slow.phase = .stillDrawing
+        XCTAssertEqual(line(slow), "Still drawing Dunes…")
+        var restarting = dunes
+        restarting.phase = .restarting
+        XCTAssertEqual(line(restarting), "Restarting Wallspan…")
+    }
+
+    func testAnnouncementsSpeakApplyingAndAppliedOnce() {
+        let dunes = C.Applying(target: "system:Dunes", name: "Dunes", kind: .show)
+        let moss = C.Applying(target: "system:Moss", name: "Moss", kind: .show)
+        func say(_ from: C.Applying?, _ to: C.Applying?, up: String? = nil) -> String? {
+            C.applyingAnnouncement(from: from, to: to, onScreenName: up)
+        }
+        XCTAssertEqual(say(nil, dunes), "Applying Dunes")
+        XCTAssertEqual(say(nil, C.Applying(kind: .other)), "Applying a new wallpaper")
+        XCTAssertEqual(say(dunes, moss), "Applying Moss")
+        XCTAssertEqual(say(dunes, nil, up: "Dunes"), "Dunes is up")
+        // Refused, or no longer waited for: nothing is up, so nothing is said.
+        XCTAssertNil(say(dunes, nil))
+        // A phase change, and a plain wait learning its tile, say nothing.
+        var slow = dunes
+        slow.phase = .stillDrawing
+        XCTAssertNil(say(dunes, slow))
+        XCTAssertNil(say(C.Applying(kind: .other), dunes))
+        XCTAssertNil(say(nil, nil))
+        XCTAssertNil(say(dunes, dunes))
+    }
+
+    func testATileIsApplyingOnlyWhileItIsNotOnScreen() {
+        let s = applyingSituation
+        let dune = tile("system:Dune", in: s)
+        let applying = C.Applying(target: "system:Dune", name: "Dune", kind: .show)
+        XCTAssertTrue(C.tileApplying(tile: dune, applying: applying, onScreenID: "system:Sonoma"))
+        XCTAssertFalse(C.tileApplying(tile: dune, applying: applying, onScreenID: "system:Dune"))
+        XCTAssertFalse(C.tileApplying(tile: dune, applying: nil, onScreenID: nil))
+        XCTAssertFalse(C.tileApplying(
+            tile: tile("system:Sonoma", in: s), applying: applying, onScreenID: nil))
+        XCTAssertFalse(C.tileApplying(tile: dune, applying: C.Applying(kind: .other), onScreenID: nil))
+    }
+
+    func testATilesLabelSaysItIsApplyingBeforeItIsUpNow() {
+        let s = applyingSituation
+        let dune = tile("system:Dune", in: s)
+        XCTAssertEqual(C.tileLabel(dune, canShow: true, applying: false, upNow: false), "Show Dune now")
+        XCTAssertEqual(C.tileLabel(dune, canShow: true, applying: true, upNow: false),
+                       "Show Dune now, applying")
+        XCTAssertEqual(C.tileLabel(dune, canShow: true, applying: false, upNow: true),
+                       "Show Dune now, up now")
+        XCTAssertEqual(C.tileLabel(dune, canShow: false, applying: false, upNow: false), "Dune")
+    }
 }

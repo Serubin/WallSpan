@@ -493,6 +493,7 @@ struct TileView: View {
     let width: CGFloat
     var focus: FocusState<String?>.Binding
     var move: (WallpaperChoice.Direction) -> Void
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var actions: WallpaperChoice.TileActions {
         var actions = WallpaperChoice.tileActions(
@@ -506,7 +507,11 @@ struct TileView: View {
         return actions
     }
     private var inRotation: Bool { library.isInRotation(tile.id) }
-    private var isCurrent: Bool { library.currentID == tile.id }
+    private var isCurrent: Bool { library.onScreenID == tile.id }
+    private var isApplying: Bool {
+        WallpaperChoice.tileApplying(
+            tile: tile, applying: library.applying, onScreenID: library.onScreenID)
+    }
     private var showsTick: Bool { actions.tick && library.cycling.rotateOn && library.canShow }
     /// Set while taking this wallpaper out would empty the rotation.
     private var tickBlock: String? { showsTick ? library.tickBlock(tile) : nil }
@@ -529,6 +534,12 @@ struct TileView: View {
             face
             downloadControls
                 .frame(width: pictureSize.width, height: pictureSize.height, alignment: .bottom)
+            if overlay == nil, isApplying {
+                applyingOverlay
+                    .frame(width: pictureSize.width, height: pictureSize.height, alignment: .bottom)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+            }
         }
         .frame(width: width)
         .padding(6)
@@ -658,13 +669,7 @@ struct TileView: View {
     }
 
     private var accessibilityLabel: String {
-        var parts = [actions.show ? "Show \(tile.name) now" : tile.name]
-        if let follows = tile.follows { parts.append(follows.badge) } else if tile.isDynamic {
-            parts.append("Dynamic")
-        }
-        if tile.availability == .notDownloaded { parts.append("not downloaded") }
-        if isCurrent { parts.append("up now") }
-        return parts.joined(separator: ", ")
+        WallpaperChoice.tileLabel(tile, canShow: actions.show, applying: isApplying, upNow: isCurrent)
     }
 
     @ViewBuilder private var badge: some View {
@@ -721,6 +726,23 @@ struct TileView: View {
             }
             .clipShape(RoundedRectangle(cornerRadius: 6))
         }
+    }
+
+    /// The same strip as the download progress, with a spinner and no figure: there is none.
+    private var applyingOverlay: some View {
+        ZStack(alignment: .bottom) {
+            LinearGradient(
+                colors: [.clear, Color.black.opacity(0.78)], startPoint: .top, endPoint: .bottom)
+                .frame(height: 56)
+            HStack(spacing: 6) {
+                ApplyingSpinner(reduceMotion: reduceMotion)
+                Text("Applying…").font(.caption).foregroundStyle(.white)
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 8)
+            .padding(.bottom, 8)
+        }
+        .clipShape(RoundedRectangle(cornerRadius: 6))
     }
 
     private func downloadButton(_ label: String) -> some View {
