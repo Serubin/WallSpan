@@ -90,9 +90,10 @@ that jumps to a category and follows the one in view.
   agent, so it keeps running after you quit the app and across logins. **Rotate** is
   separate: with it off, one wallpaper stays up and still follows you everywhere.
 - **Clicking a wallpaper shows it now**, with no Apply button, and turns Wallspan on if it was
-  off. With Rotate on it also joins the rotation. The tick on a tile adds or removes it, and
-  the × on a strip item takes it out. The rotation keeps the order you added things in, and
-  never goes empty.
+  off. Its picture says **Applying…** until the wallpaper is really on screen, and the
+  **Up now** mark moves only then. With Rotate on it also joins the rotation. The tick on a
+  tile adds or removes it, and the × on a strip item takes it out. The rotation keeps the
+  order you added things in, and never goes empty.
 - **Your Folder** comes first. **Change Folder…** is in its header, and **Rotate the whole
   folder** rotates every image in it, including ones added later, together with anything
   else you have ticked.

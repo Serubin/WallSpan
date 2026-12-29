@@ -54,7 +54,7 @@ struct TopBand: View {
                     .frame(maxWidth: .infinity, minHeight: 150, maxHeight: 150)
                 VStack(alignment: .leading, spacing: 12) {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(library.current?.name ?? "No wallpaper yet")
+                        Text(library.nameLine)
                             .font(.system(size: 17, weight: .semibold)).lineLimit(1)
                         Text(library.statusLine).foregroundStyle(.secondary)
                     }
@@ -231,6 +231,7 @@ struct StageView: View {
 /// What the cycler walks, in order, with the one up now ringed.
 struct RotationStrip: View {
     @ObservedObject var library: WallpaperLibrary
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private static let thumb = CGSize(width: 88, height: 55)
     private static let rowHeight = thumb.height + 8
@@ -286,7 +287,11 @@ struct RotationStrip: View {
         _ item: WallpaperChoice.RotationItem, count: Int, situation: WallpaperChoice.Situation
     ) -> some View {
         let tile = library.tile(for: item)
-        let isCurrent = library.currentID == item.id
+        let isCurrent = library.onScreenID == item.id
+        let isApplying = tile.map {
+            WallpaperChoice.tileApplying(
+                tile: $0, applying: library.applying, onScreenID: library.onScreenID)
+        } ?? false
         let block = library.untickBlock(item.id, in: situation)
         ZStack(alignment: .topTrailing) {
             Button {
@@ -300,6 +305,16 @@ struct RotationStrip: View {
                     .overlay(RoundedRectangle(cornerRadius: 5)
                         .stroke(isCurrent ? Color.accentColor : Color.secondary.opacity(0.4),
                                 lineWidth: isCurrent ? 3 : 1))
+                    .overlay {
+                        if isApplying {
+                            ZStack {
+                                Color.black.opacity(0.5)
+                                ApplyingSpinner(reduceMotion: reduceMotion)
+                            }
+                            .clipShape(RoundedRectangle(cornerRadius: 5))
+                            .allowsHitTesting(false)
+                        }
+                    }
                     .overlay(alignment: .bottomLeading) {
                         if item.status != .keep {
                             Image(systemName: "exclamationmark.triangle.fill")
@@ -311,7 +326,7 @@ struct RotationStrip: View {
             .disabled(tile == nil || library.busy)
             .help(item.label)
             .accessibilityLabel(tile == nil ? item.label : "Show \(item.label) now")
-            .accessibilityValue(isCurrent ? "Up now" : "")
+            .accessibilityValue(isApplying ? "Applying" : (isCurrent ? "Up now" : ""))
             if count > 1 {
                 Button { library.untick(item.id) } label: {
                     Image(systemName: "xmark.circle.fill")
@@ -325,6 +340,49 @@ struct RotationStrip: View {
                 .help(block ?? "Take \(item.label) out of the rotation")
                 .accessibilityLabel("Take \(item.label) out of the rotation")
             }
+        }
+    }
+}
+
+/// A small white spinner, or a still hourglass under Reduce Motion.
+struct ApplyingSpinner: View {
+    let reduceMotion: Bool
+
+    var body: some View {
+        Group {
+            if reduceMotion {
+                Image(systemName: "hourglass").font(.caption).foregroundStyle(.white)
+            } else {
+                SpinnerTicks()
+            }
+        }
+        .accessibilityHidden(true)
+    }
+}
+
+/// The 16pt spinner drawn in white; the AppKit one stays dim whatever the colour scheme.
+private struct SpinnerTicks: View {
+    private static let ticks = 12
+
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: 0.08)) { timeline in
+            let head = Int(timeline.date.timeIntervalSinceReferenceDate / 0.08) % Self.ticks
+            Canvas { context, size in
+                let center = CGPoint(x: size.width / 2, y: size.height / 2)
+                for tick in 0..<Self.ticks {
+                    let angle = Double(tick) / Double(Self.ticks) * 2 * .pi
+                    let (sin, cos) = (sin(angle), cos(angle))
+                    var path = Path()
+                    path.move(to: CGPoint(x: center.x + 3.5 * sin, y: center.y - 3.5 * cos))
+                    path.addLine(to: CGPoint(x: center.x + 7 * sin, y: center.y - 7 * cos))
+                    let behind = (head - tick + Self.ticks) % Self.ticks
+                    let alpha = 1 - 0.75 * Double(behind) / Double(Self.ticks - 1)
+                    context.stroke(
+                        path, with: .color(.white.opacity(alpha)),
+                        style: StrokeStyle(lineWidth: 1.6, lineCap: .round))
+                }
+            }
+            .frame(width: 16, height: 16)
         }
     }
 }

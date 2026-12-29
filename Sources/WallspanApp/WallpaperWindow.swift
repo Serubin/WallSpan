@@ -24,6 +24,12 @@ final class WallpaperWindowController: NSObject, NSWindowDelegate {
 
         self.library = library
         self.settings = settings
+        library.onAnnounce = { text in
+            NSAccessibility.post(
+                element: NSApp as Any, notification: .announcementRequested,
+                userInfo: [.announcement: text,
+                           .priority: NSAccessibilityPriorityLevel.high.rawValue])
+        }
         let controller = NSHostingController(
             rootView: WallpaperView(library: library, route: route, settings: settings) {
                 [weak self] in self?.window?.close()
@@ -59,6 +65,7 @@ final class WallpaperWindowController: NSObject, NSWindowDelegate {
     }
 
     func windowWillClose(_ notification: Notification) {
+        library?.onAnnounce = nil
         library?.windowDidClose()
         library = nil
         settings = nil
